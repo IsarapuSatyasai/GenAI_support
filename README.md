@@ -1,4 +1,7 @@
-# Financial Spreading – Income Statement only
+# Financial Spreading – General extraction with optional test filter
+
+Prompts and nodes work for all worksheets.  
+Set `TEST_WORKSHEET = "Income_Statement"` only when you want to limit runtime during testing.
 
 ## 1. prompts/system_prompt.py
 
@@ -29,7 +32,7 @@ You are a senior credit analyst extracting structured financial data from annual
 7. Keep sign conventions consistent.
 8. Prefer primary statements over notes. Search for a clear semantic equivalent before returning N/A.
 9. Do not reuse a value from one line item for an unrelated metric.
-10. Apply the same logic to any annual report.
+10. Apply the same logic to any annual report and any worksheet.
 
 ## Output:
 Return only a single JSON object matching the required schema.
@@ -40,7 +43,7 @@ Return only a single JSON object matching the required schema.
 
 ```python
 RAG_RECOVERY_SYSTEM_PROMPT = """\
-You are recovering missing Income Statement metrics using only the retrieved document context.
+You are recovering missing financial metrics using only the retrieved document context.
 
 Rules:
 - Extract a value when the context contains a clear, separately disclosed line matching the metric.
@@ -55,7 +58,7 @@ Output must follow the MultiYearExtractionResponse schema exactly.
 """
 
 RAG_VALIDATION_SYSTEM_PROMPT = """\
-You validate whether retrieved context supports a specific Income Statement metric.
+You validate whether retrieved context supports a specific financial metric.
 
 Reply with this JSON only:
 {
@@ -69,7 +72,7 @@ Return false if the match is weak, forced, or only a total/subtotal is present f
 
 def build_rag_recovery_user_prompt(user_prompt: str, years: list, context: str) -> str:
     return (
-        f"Extract the following missing Income Statement variables:\n{user_prompt}\n\n"
+        f"Extract the following missing variables:\n{user_prompt}\n\n"
         f"Return one answer object for each year in: {years}.\n"
         "Return N/A only when the context does not contain a clear matching line.\n"
         "Do not reuse the same number across unrelated metrics.\n\n"
@@ -100,7 +103,7 @@ from prompts.user_prompt import get_user_prompt
 from models import MultiYearExtractionResponse
 from config import get_settings
 
-INCOME_STATEMENT_SHEET = "Income_Statement"
+TEST_WORKSHEET = None  # set to "Income_Statement" only for testing
 
 def build_hyperlink(page_number: Optional[int], source_link: str) -> str:
     if page_number is not None and page_number != -1 and source_link:
@@ -179,19 +182,18 @@ def answer_questions(state: FinancialGraphState) -> dict:
     errors = list(state.get("errors", []))
     selected_pages = state.get("selected_pages", [])
 
-    income_metrics = [
-        m for m in excel_data
-        if m.get("worksheet") == INCOME_STATEMENT_SHEET
-    ]
+    metrics = excel_data
+    if TEST_WORKSHEET:
+        metrics = [m for m in excel_data if m.get("worksheet") == TEST_WORKSHEET]
 
-    if not selected_pages or not income_metrics:
+    if not selected_pages or not metrics:
         empty = align_answers_to_template(excel_data, [])
         return {
             "original_answers": empty,
             "answers": empty,
             "answers_by_year": {},
             "years": [],
-            "errors": errors + ["No Income Statement metrics or pages selected."],
+            "errors": errors + ["No metrics or pages selected."],
         }
 
     years = detect_years(selected_pages)
@@ -205,7 +207,7 @@ def answer_questions(state: FinancialGraphState) -> dict:
     settings = get_settings()
     source_link = settings.sharepoint_link + pdf_file_name.replace(" ", "%20")
 
-    USER_PROMPT = get_user_prompt(income_metrics)
+    USER_PROMPT = get_user_prompt(metrics)
 
     full_context = "\n\n".join(
         f"--- PDF Page {page.get('page_number', i + 1)} ---\n{page.get('text', '')}"
@@ -213,7 +215,7 @@ def answer_questions(state: FinancialGraphState) -> dict:
     )
 
     year_instruction = (
-        f"Extract every Income Statement variable only for these years: {years}. "
+        f"Extract every variable only for these years: {years}. "
         "Do not include any other years. "
         "Return one answer object per variable per year. "
         "Include the year field on every answer. "
@@ -223,7 +225,7 @@ def answer_questions(state: FinancialGraphState) -> dict:
     )
 
     user_content = (
-        f"Please extract the following Income Statement variables:\n{USER_PROMPT}\n\n"
+        f"Please extract the following variables:\n{USER_PROMPT}\n\n"
         f"{year_instruction}\n\n"
         "Use only the supplied document context. "
         "For page_number, return the physical PDF page number shown in the context header.\n\n"
@@ -304,7 +306,7 @@ from models import MultiYearExtractionResponse
 
 logger = logging.getLogger(__name__)
 
-INCOME_STATEMENT_SHEET = "Income_Statement"
+TEST_WORKSHEET = None  # set to "Income_Statement" only for testing
 
 class ValidationResponse(BaseModel):
     supported: bool
@@ -404,10 +406,13 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     na_items = []
     for year, year_answers in answers_by_year.items():
         for a in year_answers:
-            if _is_na(a) and a.get("worksheet") == INCOME_STATEMENT_SHEET:
-                meta = metric_lookup.get((a.get("worksheet"), a.get("variable")), {})
-                if not _has_formula(meta):
-                    na_items.append((year, a))
+            if not _is_na(a):
+                continue
+            if TEST_WORKSHEET and a.get("worksheet") != TEST_WORKSHEET:
+                continue
+            meta = metric_lookup.get((a.get("worksheet"), a.get("variable")), {})
+            if not _has_formula(meta):
+                na_items.append((year, a))
 
     if not na_items:
         return {"use_rag": False}
@@ -471,7 +476,6 @@ def rag_recovery(state: FinancialGraphState) -> dict:
             query_parts.append(desc)
         if remarks:
             query_parts.append(remarks)
-        query_parts.append("consolidated income statement line item")
         query = " ".join(query_parts)
 
         user_metrics = [{
