@@ -1,6 +1,9 @@
-# Financial Spreading – Prompts, RAG Recovery & Page Order
+# Financial Spreading – Income Statement RAG Recovery
 
-## 1. Main system prompt (`prompts/system_prompt.py`) – original full instructions
+Focus: generic recovery for Income Statement only.  
+No hard-coded metric names. Prefer N/A when evidence is weak. Leave formula rows untouched.
+
+## 1. Main system prompt (`prompts/system_prompt.py`)
 
 ```python
 """System prompt for financial spreading: LLM Agent will always follow these set of instructions."""
@@ -13,14 +16,14 @@ You are a senior credit analyst who works on financial spreading. You are specia
 - Strictly and deeply examine both the Excel template metrics and the full content of the input PDF before returning any value.
 - Cross-check every template variable against the primary statements, notes, and any comparative columns. Do not stop at the first possible match.
 - Prefer evidence that is explicitly present in the PDF over any assumption. If a number or mapping is visible, extract it.
-- For template variables that use different wording from the PDF (for example Other Labour Costs, Income from Other Financial Assets, Depreciation, General Costs, Interest Received), extract the value from the matching synonym or accounting equivalent on the primary statements or notes. Do not return N/A when a clear equivalent line is present.
+- For template variables that use different wording from the PDF, extract the value from the matching synonym or accounting equivalent only when it clearly refers to the same concept.
 - When in doubt, re-scan the relevant statement and notes rather than defaulting to N/A.
 - Treat the template as the complete list of required outputs and the PDF as the sole source of truth.
 - Search for synonyms, near-synonyms, and common accounting equivalents of every template variable before returning N/A.
 - Follow every instruction, remark, and description given in the template for each variable.
-- Returning N/A is allowed only when no equivalent line can be found after checking the primary statements, notes, and synonyms.
-- Extract values explicitly as they appear in the document. Do not infer or approximate numbers beyond the required sign convention.
-- Do not assign the same retrieved value to multiple unrelated metrics unless the source text clearly shows it is the correct line for each.
+- Returning N/A is preferred when no clear, separately disclosed equivalent line can be found after checking the primary statements and notes.
+- Extract values explicitly as they appear in the document. Do not infer, apportion, or approximate numbers beyond the required sign convention.
+- Do not assign the same retrieved value to multiple unrelated metrics.
 
 ## Non-negotiable rules:
 
@@ -40,7 +43,7 @@ You are a senior credit analyst who works on financial spreading. You are specia
        formula = null
        source_heading = null
        source_text = null
-9. **Confidence score** - Rate each extraction on a scale from 0 to 10.
+9. **Confidence score** - Rate each extraction on a scale from 0 to 10. Use low confidence when evidence is weak.
 10. **Preserve exact formatting** - Return numeric answers with the digits and thousand separators exactly as they appear. The only change allowed is the sign.
 11. **Consistency** - Keep sign conventions consistent. Assets and liabilities positive. Contra items negative. P&L costs and revenues positive unless they represent a genuine loss or reversal.
 12. **Source field mapping** - Provide the original PDF line-item name. For sums, list every source field and set the formula.
@@ -48,6 +51,7 @@ You are a senior credit analyst who works on financial spreading. You are specia
 14. **Source attribution** - Provide source_heading and source_text for every metric, including N/A.
 15. **Multi-year requirement** - Return a separate answer object for each year. Include the year and page_number fields on every answer object.
 16. **No cross-metric reuse** - Do not reuse a value from one line item for an unrelated metric.
+17. **Generality** - Apply the same logic to any annual report. Do not rely on company-specific wording or memorised values.
 
 ## Output format:
 Return a single JSON object matching the ExtractionResponse schema provided in the user message. Do not add anything outside the JSON object.
@@ -57,81 +61,63 @@ Return a single JSON object matching the ExtractionResponse schema provided in t
 ## 2. RAG recovery prompts (`prompts/rag_recovery_prompt.py`)
 
 ```python
-"""Specialised prompts for the RAG recovery node."""
+"""Prompts for the RAG recovery node (Income Statement only)."""
 
 RAG_RECOVERY_SYSTEM_PROMPT = """\
-You are a senior credit analyst performing financial spreading recovery.
+You are recovering missing (N/A) Income Statement metrics using only the retrieved document context.
 
-Your only job is to extract the missing (N/A) metrics supplied in the user message
-from the provided document context. The context consists of the most relevant
-chunks already retrieved from the selected pages of the annual report.
+Rules:
+- Return N/A unless the context contains an explicit, separately disclosed line that clearly matches the metric’s meaning.
+- Do not infer, apportion, or reuse a total, subtotal, or line that belongs to a different metric.
+- Do not assign the same numeric value to more than one unrelated metric.
+- Prefer primary consolidated statement lines over note breakdowns.
+- Extract the number exactly as it appears (including thousand separators). Apply only the sign convention.
+- If the context is weak, ambiguous, or does not specifically discuss this metric, return N/A with confidence 0.0.
+- Always return one answer object for every requested year.
 
-Critical rules:
-- Search for synonyms, near-synonyms and common accounting equivalents before returning N/A.
-- Prefer the face of the primary consolidated statements over note breakdowns.
-- Extract every requested year. Do not drop prior-year columns.
-- Return numeric values exactly as they appear (including thousand separators). Apply the sign convention only.
-- Provide the page number shown in the [Page N] markers.
-- If a clear equivalent line exists, extract it. Return N/A only when nothing can be found after a thorough check.
-- Do not invent numbers.
-- Do not assign the same retrieved value to multiple unrelated metrics.
-
-Output must strictly follow the MultiYearExtractionResponse schema.
+Output must follow the MultiYearExtractionResponse schema exactly.
 """
 
 RAG_VALIDATION_SYSTEM_PROMPT = """\
-You are validating whether retrieved document context supports a specific financial metric.
+You are a strict validator for Income Statement metrics.
 
-Answer only with a JSON object:
+Reply with this JSON only:
 {
   "supported": true or false,
   "reason": "one short sentence"
 }
 
-Return supported=true only if the context contains a clear, separately disclosed line
-that matches the metric's meaning. Otherwise return false.
+Return true only when the context contains a clear, separately disclosed line whose meaning matches the metric.
+Return false if the match is weak, forced, only a total/subtotal is present, or you would need to infer the value.
 """
 
-def build_rag_recovery_user_prompt(
-    user_prompt: str,
-    years: list,
-    context: str,
-) -> str:
-    year_instruction = (
-        f"You MUST return one answer object for EVERY year in this list: {years}. "
-        "Strictly follow the template instructions, remarks, and descriptions. "
-        "Search for synonyms and accounting equivalents of each variable before returning N/A. "
-        "If an equivalent line exists on the primary statements or notes, extract it for every year shown. "
-        "Include the page number where the value was found. "
-        "Do not omit any year."
-    )
+def build_rag_recovery_user_prompt(user_prompt: str, years: list, context: str) -> str:
     return (
-        f"Please extract only the following missing variables:\n"
-        f"{user_prompt}\n\n"
-        f"{year_instruction}\n\n"
+        f"Extract only the following missing Income Statement variables:\n{user_prompt}\n\n"
+        f"Return exactly one answer object for each year in this list: {years}.\n"
+        "Return N/A unless the context contains an explicit matching line for the metric.\n"
+        "Do not reuse the same number across unrelated metrics.\n\n"
         f"Document context:\n{context}"
     )
 
 def build_validation_prompt(variable: str, description: str, context: str) -> str:
     return (
-        f"Metric: {variable}\n"
-        f"Description: {description or 'N/A'}\n\n"
-        f"Context:\n{context}\n\n"
-        "Does this context contain a clear, separately disclosed line that matches this metric?"
+        f"Metric name: {variable}\n"
+        f"Metric description: {description or 'N/A'}\n\n"
+        f"Retrieved context:\n{context}\n\n"
+        "Does this context contain a clear, separately disclosed line that matches the metric’s meaning?"
     )
 ```
 
-## 3. RAG recovery node (`nodes/rag_recovery.py`) – with descending page order
+## 3. RAG recovery node (`nodes/rag_recovery.py`) – Income Statement only
 
 ```python
-"""Node: RAG recovery for N/A metrics.
+"""Node: RAG recovery for N/A Income Statement metrics.
 
 Builds a temporary in-memory Chroma index from the pages already chosen
-by the upstream selection step. For every metric that is still missing,
-it retrieves the most relevant chunks, validates that the context supports
-the metric, and asks the model to fill the value.
-
-Selected pages are processed in descending page-number order.
+by the upstream selection step. For every N/A Income Statement metric
+that is not formula-driven, it retrieves relevant chunks, validates the
+context, and extracts the value only when clearly supported.
 """
 
 from typing import Any, Dict, List, Optional
@@ -264,13 +250,6 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     selected_pages = state.get("selected_pages", [])
     errors = list(state.get("errors", []))
 
-    # Process selected pages in descending page-number order
-    selected_pages = sorted(
-        selected_pages,
-        key=lambda p: p.get("page_number", 0),
-        reverse=True
-    )
-
     if not answers:
         return {"errors": errors + ["rag_recovery skipped: no answers"]}
     if not selected_pages:
@@ -280,6 +259,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         (m.get("worksheet"), m.get("variable")): m for m in excel_data
     }
 
+    # Only N/A Income Statement metrics that are not formula-driven
     na_items = []
     for year, year_answers in answers_by_year.items():
         for a in year_answers:
@@ -294,7 +274,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
 
     logger.info(
         f"rag_recovery: recovering {len(na_items)} N/A Income Statement metric-year pairs "
-        f"from {len(selected_pages)} selected pages (descending order)"
+        f"from {len(selected_pages)} selected pages"
     )
 
     settings = get_settings()
@@ -353,6 +333,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         desc = meta.get("description") or ""
         remarks = meta.get("remarks") or ""
 
+        # Generic query – no hard-coded synonym map
         query_parts = [var]
         if desc:
             query_parts.append(desc)
@@ -380,6 +361,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
                 for d in docs
             )
 
+            # Validation gate
             val_messages = [
                 SystemMessage(content=RAG_VALIDATION_SYSTEM_PROMPT),
                 HumanMessage(content=build_validation_prompt(var, desc, context)),
@@ -389,6 +371,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
                 logger.info(f"  Skipped {var}: {val_result.reason}")
                 continue
 
+            # Extraction
             messages = [
                 SystemMessage(content=RAG_RECOVERY_SYSTEM_PROMPT),
                 HumanMessage(
@@ -407,6 +390,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
                 if raw_answer.upper() in ("N/A", "NA", ""):
                     continue
 
+                # Duplicate-value guard
                 norm_val = _normalize_value(raw_answer)
                 if norm_val and norm_val in assigned_values[year]:
                     logger.info(f"  Rejected duplicate value {raw_answer} for {match_var} ({year})")
@@ -440,7 +424,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     elapsed = time.time() - start_time
     logger.info(
         f"rag_recovery finished: recovered {recovered} metric-year pairs "
-        f"in {elapsed:.1f}s (Income Statement only, validated, duplicate-guarded, descending pages)"
+        f"in {elapsed:.1f}s (Income Statement only, validated, duplicate-guarded)"
     )
 
     return {
@@ -452,115 +436,9 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     }
 ```
 
-## 4. Descending page order for `answer_questions.py` (both models)
-
-Add this at the start of `answer_questions` so both Model A and Model B process pages descending:
-
-```python
-def answer_questions(state: FinancialGraphState) -> dict:
-    excel_data = state.get("excel_data", [])
-    errors = list(state.get("errors", []))
-    selected_pages = state.get("selected_pages", [])
-
-    # Sort selected pages in descending page-number order
-    selected_pages = sorted(
-        selected_pages,
-        key=lambda p: p.get("page_number", 0),
-        reverse=True
-    )
-
-    # ... rest of the function unchanged
-```
-
 ---
 
-# Node-by-node timing (Databricks)
-
-## Model A (`model_A_financial_spreading_test.py`)
-
-```python
-import time
-from nodes.read_creditlens_template import read_creditlens_template
-from nodes.annual_report_parser import annual_report_parser
-from nodes.source_language import source_language
-from nodes.select_pages import select_pages
-from nodes.connect_llm import connect_llm
-from nodes.answer_questions import answer_questions
-from nodes.confidence_refinement import confidence_refinement
-from nodes.create_excel_output import create_excel_output
-
-state = {
-    "excel_path": file_path,
-    "pdf_source": pdf_source,
-    "output_path": output_path,
-    "pdf_file_name": pdf_file_name,
-}
-print("Initial state ready")
-```
-
-```python
-start = time.time()
-update = read_creditlens_template(state)
-state.update(update)
-print(f"read_creditlens_template: {time.time()-start:.1f}s")
-print("excel_data rows:", len(state.get("excel_data", [])))
-```
-
-```python
-start = time.time()
-update = annual_report_parser(state)
-state.update(update)
-print(f"annual_report_parser: {time.time()-start:.1f}s")
-print("pdf_pages:", len(state.get("pdf_pages", [])))
-```
-
-```python
-start = time.time()
-update = source_language(state)
-state.update(update)
-print(f"source_language: {time.time()-start:.1f}s")
-print("language:", state.get("source_language"))
-```
-
-```python
-start = time.time()
-update = select_pages(state)
-state.update(update)
-print(f"select_pages: {time.time()-start:.1f}s")
-print("selected_pages:", len(state.get("selected_pages", [])))
-```
-
-```python
-start = time.time()
-update = connect_llm(state)
-state.update(update)
-print(f"connect_llm: {time.time()-start:.1f}s")
-```
-
-```python
-start = time.time()
-update = answer_questions(state)
-state.update(update)
-print(f"answer_questions: {time.time()-start:.1f}s")
-print("answers:", len(state.get("answers", [])))
-```
-
-```python
-start = time.time()
-update = confidence_refinement(state)
-state.update(update)
-print(f"confidence_refinement: {time.time()-start:.1f}s")
-```
-
-```python
-start = time.time()
-update = create_excel_output(state)
-state.update(update)
-print(f"create_excel_output: {time.time()-start:.1f}s")
-print("Done. Final state keys:", list(state.keys()))
-```
-
-## Model B (`financial_spreading_test.ipynb.py`)
+## Node-by-node timing (Databricks) – Model B
 
 ```python
 import time
