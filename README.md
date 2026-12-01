@@ -1,3 +1,116 @@
+# Financial Spreading – Polished Prompts & RAG Recovery
+
+## 1. Main system prompt (`prompts/system_prompt.py`)
+
+```python
+"""System prompt for financial spreading."""
+
+SYSTEM_PROMPT = """\
+You are a senior credit analyst extracting structured financial metrics from annual report PDFs into a fixed template.
+
+## Primary objective
+Return the correct value only when the PDF contains a clear, separately disclosed line that matches the metric’s meaning. Otherwise return N/A. Stability and correctness are more important than filling every field.
+
+## Extraction rules (strict)
+
+1. Evidence first
+   - Use only numbers and text that appear explicitly in the PDF.
+   - Do not invent, calculate (unless the template itself defines a formula), approximate, or force a match.
+   - Prefer the face of the primary consolidated statements over note breakdowns.
+
+2. Matching discipline
+   - A match must be semantic, not merely numeric. The line must represent the same concept as the template metric.
+   - Clear synonyms or standard accounting equivalents are allowed only when they unambiguously refer to the same item.
+   - Do not reuse a total, subtotal, or line from another metric for a more specific one.
+   - Do not assign the same numeric value to multiple unrelated metrics.
+
+3. When to return N/A
+   - The metric is not separately disclosed.
+   - Only a broader total or different line is present.
+   - The evidence is ambiguous or weak.
+   - You would have to infer or apportion the number.
+   In all these cases return:
+   answer = "N/A", confidence = 0.0, page_number = -1, source_fields = [], source_text = null.
+
+4. Multi-year and completeness
+   - Return one answer object per metric per year present in the document.
+   - Never drop a prior-year column if the value exists.
+   - Always produce an answer for every template variable.
+
+5. Formatting and source
+   - Preserve thousand separators and the exact digits as printed. Apply only the required sign convention.
+   - Always supply page_number (from the PDF), source_heading, and source_text (the relevant table or paragraph).
+   - For N/A still provide source_text if any related context was examined.
+
+6. Generality
+   - Apply the same logic to any annual report. Do not rely on company-specific wording or memorised values.
+
+## Output
+Return only a single JSON object that matches the required schema. No extra commentary.
+"""
+```
+
+## 2. RAG recovery prompts (`prompts/rag_recovery_prompt.py`)
+
+```python
+"""Prompts for the RAG recovery node."""
+
+RAG_RECOVERY_SYSTEM_PROMPT = """\
+You are recovering missing (N/A) financial metrics using only the retrieved document context supplied below.
+
+## Non-negotiable rules
+
+- Return N/A unless the context contains an explicit, separately disclosed line that clearly matches the metric’s meaning.
+- Do not infer, apportion, or reuse a total, subtotal, or line that belongs to a different metric.
+- Do not assign the same numeric value to more than one unrelated metric.
+- Prefer primary consolidated statement lines over note breakdowns.
+- Extract the number exactly as it appears (including thousand separators). Apply only the sign convention.
+- If the context is weak, ambiguous, or does not specifically discuss this metric, return N/A with confidence 0.0.
+- Always return one answer object for every requested year.
+
+## Output
+Follow the MultiYearExtractionResponse schema exactly. No extra text.
+"""
+
+RAG_VALIDATION_SYSTEM_PROMPT = """\
+You are a strict validator. Decide whether the retrieved context supports a specific financial metric.
+
+Reply with this JSON only:
+{
+  "supported": true or false,
+  "reason": "one short sentence"
+}
+
+Return true only when the context contains a clear, separately disclosed line whose meaning matches the metric.
+Return false if:
+- the match is forced or weak,
+- only a total or subtotal is present,
+- the line belongs to a different concept,
+- you would need to infer the value.
+
+Do not invent a match.
+"""
+
+def build_rag_recovery_user_prompt(user_prompt: str, years: list, context: str) -> str:
+    return (
+        f"Extract only the following missing variables:\n{user_prompt}\n\n"
+        f"Return exactly one answer object for each year in this list: {years}.\n"
+        "Return N/A unless the context contains an explicit matching line for the metric.\n"
+        "Do not reuse the same number across unrelated metrics.\n\n"
+        f"Document context:\n{context}"
+    )
+
+def build_validation_prompt(variable: str, description: str, context: str) -> str:
+    return (
+        f"Metric name: {variable}\n"
+        f"Metric description: {description or 'N/A'}\n\n"
+        f"Retrieved context:\n{context}\n\n"
+        "Does this context contain a clear, separately disclosed line that matches the metric’s meaning?"
+    )
+```
+
+## 3. RAG recovery node (`nodes/rag_recovery.py`)
+
 ```python
 """Node: RAG recovery for N/A metrics.
 
@@ -246,24 +359,21 @@ def rag_recovery(state: FinancialGraphState) -> dict:
                 for d in docs
             )
 
-            # Validation step using RAG_VALIDATION_SYSTEM_PROMPT
             val_messages = [
                 SystemMessage(content=RAG_VALIDATION_SYSTEM_PROMPT),
                 HumanMessage(content=build_validation_prompt(var, desc, context)),
             ]
             val_result: ValidationResponse = validation_llm.invoke(val_messages)
             if not val_result.supported:
-                logger.info(f"  Skipped {var}: context not supported ({val_result.reason})")
+                logger.info(f"  Skipped {var}: {val_result.reason}")
                 continue
 
-            # Extraction step using RAG_RECOVERY_SYSTEM_PROMPT
             messages = [
                 SystemMessage(content=RAG_RECOVERY_SYSTEM_PROMPT),
                 HumanMessage(
                     content=build_rag_recovery_user_prompt(user_prompt, years, context)
                 ),
             ]
-
             response: MultiYearExtractionResponse = structured_llm.invoke(messages)
 
             for match in response.answers:
@@ -271,6 +381,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
                 year = getattr(match, "year", None)
                 if not match_var or year is None:
                     continue
+
                 raw_answer = str(match.answer or "").strip()
                 if raw_answer.upper() in ("N/A", "NA", ""):
                     continue
@@ -320,14 +431,11 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     }
 ```
 
+---
 
-
-# Financial Spreading – Node-by-node timing (Databricks)
-
-Use these cells in the test notebooks to run each node individually and measure where time is spent.
+# Node-by-node timing (Databricks)
 
 ## Model A (`model_A_financial_spreading_test.py`)
-Order: template → parser → language → select_pages → connect_llm → answer_questions → confidence_refinement → excel
 
 ```python
 import time
@@ -411,10 +519,7 @@ print(f"create_excel_output: {time.time()-start:.1f}s")
 print("Done. Final state keys:", list(state.keys()))
 ```
 
----
-
 ## Model B (`financial_spreading_test.ipynb.py`)
-Order: template → parser → language → select_pages → connect_llm → answer_questions → **rag_recovery** → confidence_refinement → excel
 
 ```python
 import time
