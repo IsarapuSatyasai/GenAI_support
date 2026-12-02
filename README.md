@@ -1,4 +1,53 @@
 ```python
+RAG_RECOVERY_SYSTEM_PROMPT = """\
+You are recovering missing financial metrics using only the retrieved document context.
+
+Rules:
+- Follow the Description given for each variable. It defines what the metric means and how it should be matched.
+- Extract a value only when the context contains a clear, separately disclosed line that matches the variable as described.
+- Return N/A when the context does not support the metric or the match is ambiguous.
+- Do not infer, apportion, or reuse a total or unrelated line.
+- Do not assign the same numeric value to more than one unrelated metric.
+- Prefer the face of the primary consolidated statements over note breakdowns when both exist.
+- If a Formula is present for the variable, leave the answer as N/A.
+- Extract numbers exactly as they appear.
+- Always return one answer object per requested year.
+
+Output must follow the MultiYearExtractionResponse schema exactly.
+"""
+
+RAG_VALIDATION_SYSTEM_PROMPT = """\
+You validate whether retrieved context supports a specific financial metric.
+
+Reply with this JSON only:
+{
+  "supported": true or false,
+  "reason": "one short sentence"
+}
+
+Return true only if the context contains a clear line that matches the metric according to its Description.
+Return false if the match is weak, forced, or only a total/subtotal is present for a more specific metric.
+"""
+
+def build_rag_recovery_user_prompt(user_prompt: str, years: list, context: str) -> str:
+    return (
+        f"Extract the following missing variables:\n{user_prompt}\n\n"
+        f"Return one answer object for each year in: {years}.\n"
+        "Follow the Description of each variable.\n"
+        "Return N/A only when the context does not contain a clear matching line.\n"
+        "Do not reuse the same number across unrelated metrics.\n\n"
+        f"Document context:\n{context}"
+    )
+
+def build_validation_prompt(variable: str, description: str, context: str) -> str:
+    return (
+        f"Metric: {variable}\n"
+        f"Description: {description or 'N/A'}\n\n"
+        f"Context:\n{context}\n\n"
+        "Does this context contain a clear line that matches this metric according to its Description?"
+    )
+```
+```python
 """System prompt for financial spreading: LLM Agent will always follow these set of instructions."""
 
 SYSTEM_PROMPT = """\
