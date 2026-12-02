@@ -1,55 +1,10 @@
+# Financial Spreading – Direct RAG Extraction
+
+Bypass `answer_questions`. RAG recovery extracts all metrics from selected pages.
+
+## 1. prompts/system_prompt.py
+
 ```python
-RAG_RECOVERY_SYSTEM_PROMPT = """\
-You are recovering missing financial metrics using only the retrieved document context.
-
-Rules:
-- Follow the Description given for each variable. It defines what the metric means and how it should be matched.
-- Extract a value only when the context contains a clear, separately disclosed line that matches the variable as described.
-- Return N/A when the context does not support the metric or the match is ambiguous.
-- Do not infer, apportion, or reuse a total or unrelated line.
-- Do not assign the same numeric value to more than one unrelated metric.
-- Prefer the face of the primary consolidated statements over note breakdowns when both exist.
-- If a Formula is present for the variable, leave the answer as N/A.
-- Extract numbers exactly as they appear.
-- Always return one answer object per requested year.
-
-Output must follow the MultiYearExtractionResponse schema exactly.
-"""
-
-RAG_VALIDATION_SYSTEM_PROMPT = """\
-You validate whether retrieved context supports a specific financial metric.
-
-Reply with this JSON only:
-{
-  "supported": true or false,
-  "reason": "one short sentence"
-}
-
-Return true only if the context contains a clear line that matches the metric according to its Description.
-Return false if the match is weak, forced, or only a total/subtotal is present for a more specific metric.
-"""
-
-def build_rag_recovery_user_prompt(user_prompt: str, years: list, context: str) -> str:
-    return (
-        f"Extract the following missing variables:\n{user_prompt}\n\n"
-        f"Return one answer object for each year in: {years}.\n"
-        "Follow the Description of each variable.\n"
-        "Return N/A only when the context does not contain a clear matching line.\n"
-        "Do not reuse the same number across unrelated metrics.\n\n"
-        f"Document context:\n{context}"
-    )
-
-def build_validation_prompt(variable: str, description: str, context: str) -> str:
-    return (
-        f"Metric: {variable}\n"
-        f"Description: {description or 'N/A'}\n\n"
-        f"Context:\n{context}\n\n"
-        "Does this context contain a clear line that matches this metric according to its Description?"
-    )
-```
-```python
-"""System prompt for financial spreading: LLM Agent will always follow these set of instructions."""
-
 SYSTEM_PROMPT = """\
 You are a senior credit analyst extracting structured financial data from annual report PDFs.
 
@@ -93,6 +48,8 @@ Return a single JSON object matching the ExtractionResponse schema. Do not add a
 """
 ```
 
+## 2. prompts/user_prompt.py
+
 ```python
 def get_user_prompt(metrics: list) -> str:
     lines = []
@@ -111,4 +68,254 @@ def get_user_prompt(metrics: list) -> str:
         lines.append("- " + " | ".join(parts))
 
     return "\n".join(lines)
+```
+
+## 3. prompts/rag_recovery_prompt.py
+
+```python
+RAG_RECOVERY_SYSTEM_PROMPT = """\
+You are extracting financial metrics using only the retrieved document context.
+
+Rules:
+- Follow the Description given for each variable. It defines what the metric means and how it should be matched.
+- Extract a value only when the context contains a clear, separately disclosed line that matches the variable as described.
+- Return N/A when the context does not support the metric or the match is ambiguous.
+- Do not infer, apportion, or reuse a total or unrelated line.
+- Do not assign the same numeric value to more than one unrelated metric.
+- Prefer the face of the primary consolidated statements over note breakdowns when both exist.
+- If a Formula is present for the variable, leave the answer as N/A.
+- Extract numbers exactly as they appear.
+- Always return one answer object per requested year.
+
+Output must follow the MultiYearExtractionResponse schema exactly.
+"""
+
+RAG_VALIDATION_SYSTEM_PROMPT = """\
+You validate whether retrieved context supports a specific financial metric.
+
+Reply with this JSON only:
+{
+  "supported": true or false,
+  "reason": "one short sentence"
+}
+
+Return true only if the context contains a clear line that matches the metric according to its Description.
+Return false if the match is weak, forced, or only a total/subtotal is present for a more specific metric.
+"""
+
+def build_rag_recovery_user_prompt(user_prompt: str, years: list, context: str) -> str:
+    return (
+        f"Extract the following variables:\n{user_prompt}\n\n"
+        f"Return one answer object for each year in: {years}.\n"
+        "Follow the Description of each variable.\n"
+        "Return N/A only when the context does not contain a clear matching line.\n"
+        "Do not reuse the same number across unrelated metrics.\n\n"
+        f"Document context:\n{context}"
+    )
+
+def build_validation_prompt(variable: str, description: str, context: str) -> str:
+    return (
+        f"Metric: {variable}\n"
+        f"Description: {description or 'N/A'}\n\n"
+        f"Context:\n{context}\n\n"
+        "Does this context contain a clear line that matches this metric according to its Description?"
+    )
+```
+
+## 4. graph/graph_workflow_model_B.py
+
+```python
+def build_graph():
+    workflow = StateGraph(FinancialGraphState)
+
+    workflow.add_node("read_creditlens_template", read_creditlens_template)
+    workflow.add_node("annual_report_parser", annual_report_parser)
+    workflow.add_node("source_language", source_language)
+    workflow.add_node("select_pages", select_pages)
+    workflow.add_node("connect_llm", connect_llm)
+    workflow.add_node("rag_recovery", rag_recovery)
+    workflow.add_node("confidence_refinement", confidence_refinement)
+    workflow.add_node("create_excel_output", create_excel_output)
+
+    workflow.add_edge(START, "read_creditlens_template")
+    workflow.add_edge("read_creditlens_template", "annual_report_parser")
+    workflow.add_edge("annual_report_parser", "source_language")
+    workflow.add_edge("source_language", "select_pages")
+    workflow.add_edge("select_pages", "connect_llm")
+    workflow.add_edge("connect_llm", "rag_recovery")
+    workflow.add_edge("rag_recovery", "confidence_refinement")
+    workflow.add_edge("confidence_refinement", "create_excel_output")
+    workflow.add_edge("create_excel_output", END)
+
+    return workflow.compile()
+```
+
+## 5. nodes/rag_recovery.py (extracts all metrics)
+
+```python
+def rag_recovery(state: FinancialGraphState) -> dict:
+    excel_data = state.get("excel_data", [])
+    selected_pages = state.get("selected_pages", [])
+    errors = list(state.get("errors", []))
+
+    selected_pages = sorted(
+        selected_pages,
+        key=lambda p: p.get("page_number", 0),
+        reverse=True
+    )
+
+    if not selected_pages:
+        return {"errors": errors + ["rag_recovery skipped: no selected_pages"]}
+
+    years = state.get("years") or [None]
+
+    answers_by_year = {}
+    for year in years:
+        answers_by_year[year] = [
+            {
+                "worksheet": m.get("worksheet"),
+                "variable": m.get("variable"),
+                "answer": "N/A",
+                "confidence": 0.0,
+                "page_number": -1,
+                "source_fields": [],
+                "formula": m.get("formula"),
+                "source_heading": None,
+                "source_text": None,
+            }
+            for m in excel_data
+        ]
+
+    to_extract = [m for m in excel_data if not _has_formula(m)]
+
+    if not to_extract:
+        latest = years[0] if years else None
+        return {
+            "answers": answers_by_year.get(latest, []),
+            "answers_by_year": answers_by_year,
+            "use_rag": False,
+        }
+
+    settings = get_settings()
+    chunk_size = settings.rag_chunk_size
+    chunk_overlap = settings.rag_chunk_overlap
+    top_k = settings.rag_similarity_top_k
+    page_char_limit = getattr(settings, "rag_page_char_limit", 2500)
+    do_rerank = getattr(settings, "rag_rerank_enabled", True)
+    rerank_top_n = settings.rag_rerank_top_n
+    rerank_model = settings.rag_rerank_model
+
+    try:
+        embedding_model = AzureOpenAIEmbeddings(
+            azure_deployment=settings.rag_embedding_model,
+            azure_endpoint=os.environ["AZURE_OPENAI_ENDPOINT"],
+            api_version=os.environ.get(
+                "AZURE_OPENAI_API_VERSION", settings.azure_openai_api_version
+            ),
+        )
+        vectorstore = _build_inmemory_index(
+            selected_pages, embedding_model, chunk_size, chunk_overlap, page_char_limit
+        )
+        if vectorstore is None:
+            return {"errors": errors + ["rag_recovery: failed to build index"]}
+        retriever = vectorstore.as_retriever(search_kwargs={"k": top_k})
+    except Exception as exc:
+        return {"errors": errors + [f"Failed to build index: {exc}"]}
+
+    llm = create_llm(
+        azure_deployment=settings.rag_llm_model,
+        top_p=settings.llm_top_p,
+    )
+    structured_llm = (
+        llm.with_structured_output(MultiYearExtractionResponse)
+        .with_retry(wait_exponential_jitter=True, stop_after_attempt=3)
+    )
+    validation_llm = (
+        llm.with_structured_output(ValidationResponse)
+        .with_retry(wait_exponential_jitter=True, stop_after_attempt=2)
+    )
+
+    assigned_values = defaultdict(set)
+
+    for m in to_extract:
+        var = m.get("variable")
+        desc = m.get("description") or ""
+        query_parts = [var]
+        if desc:
+            query_parts.append(desc)
+        query = " ".join(query_parts)
+
+        user_metrics = [{
+            "worksheet": m.get("worksheet"),
+            "variable": var,
+            "description": desc,
+            "formula": m.get("formula"),
+        }]
+        user_prompt = get_user_prompt(user_metrics)
+
+        try:
+            docs = retriever.invoke(query)
+            if do_rerank:
+                docs = _rerank(docs, query, rerank_model, rerank_top_n)
+
+            context = "\n\n".join(
+                f"[Page {d.metadata.get('page_number', '?')}]\n{d.page_content}"
+                for d in docs
+            )
+
+            val_messages = [
+                SystemMessage(content=RAG_VALIDATION_SYSTEM_PROMPT),
+                HumanMessage(content=build_validation_prompt(var, desc, context)),
+            ]
+            val_result = validation_llm.invoke(val_messages)
+            if not val_result.supported:
+                continue
+
+            messages = [
+                SystemMessage(content=RAG_RECOVERY_SYSTEM_PROMPT),
+                HumanMessage(content=build_rag_recovery_user_prompt(user_prompt, years, context)),
+            ]
+            response = structured_llm.invoke(messages)
+
+            for match in response.answers:
+                match_var = match.variable
+                year = getattr(match, "year", None) or years[0]
+                if not match_var:
+                    continue
+
+                raw_answer = str(match.answer or "").strip()
+                if raw_answer.upper() in ("N/A", "NA", ""):
+                    continue
+
+                norm_val = _normalize_value(raw_answer)
+                if norm_val and norm_val in assigned_values[year]:
+                    continue
+
+                for item in answers_by_year.get(year, []):
+                    if item.get("variable") == match_var and item.get("answer") == "N/A":
+                        item["answer"] = raw_answer
+                        item["confidence"] = match.confidence or 0.65
+                        item["source_fields"] = match.source_fields or []
+                        item["source_text"] = match.source_text or ""
+                        item["page_number"] = getattr(match, "page_number", -1)
+                        item["source_link"] = "RAG"
+                        item["rag_extracted"] = "Yes"
+                        if norm_val:
+                            assigned_values[year].add(norm_val)
+                        break
+
+        except Exception as exc:
+            errors.append(f"rag_recovery metric '{var}' error: {exc}")
+
+    latest = years[0] if years else None
+    answers = answers_by_year.get(latest, [])
+
+    return {
+        "answers": answers,
+        "answers_by_year": answers_by_year,
+        "years": [y for y in years if y is not None],
+        "errors": errors,
+        "use_rag": True,
+        "rag_collection_name": "in-memory-chroma",
+    }
 ```
