@@ -1,3 +1,4 @@
+### rag_recovery node
 ```python
 """Node: RAG recovery — extraction only, consolidated-first, anti-reuse.
 
