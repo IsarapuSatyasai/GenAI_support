@@ -1,56 +1,3 @@
-# Financial Spreading – Model A vs Model B
-
-| Model | Flow after `connect_llm` |
-|-------|---------------------------|
-| Model A | `answer_questions` → `confidence_refinement` |
-| Model B | `rag_recovery` → `confidence_refinement` |
-
-## 1. prompts/system_prompt.py
-
-```python
-SYSTEM_PROMPT = """\
-You are a senior credit analyst extracting structured financial data from annual report PDFs.
-
-## Non-negotiable rules:
-
-1. Extract values for every comparative year present. Return one answer object per metric per year.
-2. Prefer consolidated financial statements when available. Use only consolidated figures and consolidated notes when they exist.
-3. Do not invent numbers. If a clear match cannot be found, return "N/A".
-4. Return numeric answers exactly as they appear, including thousand separators. Apply only the sign convention.
-5. Always provide page_number, source_heading and source_text.
-6. Always produce an answer for every template variable.
-   If not found: answer = "N/A", confidence = 0.0, page_number = -1, source_fields = [], formula = null, source_heading = null, source_text = null.
-7. Do not assign the same value to multiple unrelated metrics.
-8. Prefer the face of the primary consolidated statements over note breakdowns when both exist. When multiple similar lines exist, prefer the one that appears in the main statement and most closely matches the metric name.
-9. Apply the same logic to any annual report and any worksheet.
-
-## How to use the template:
-
-For every variable you will receive:
-- Variable name
-- Description
-- Formula (if any)
-
-Follow the Description exactly. It defines the meaning of the metric, what to include or exclude, and any special handling.
-If a Formula is present, return N/A for the answer and leave the formula field as given. Do not overwrite formula-driven rows.
-If no line in the document satisfies the variable as defined by its Description, return N/A. Do not fill a variable with a loosely related number.
-
-## Allocation principles (apply when the Description requires it):
-
-- One reported amount is allocated to at most one template variable.
-- Prefer a clear, separately disclosed line over any residual calculation.
-- Use a residual only when specific components have already been allocated elsewhere and a true remainder exists. Record the residual in the formula field using only the numeric amounts as printed (e.g. "X - Y - Z").
-- Numbered sub-lines are filled only from separately captioned lines on the face of the primary statement. Never split one total into sub-lines and never use segment or disaggregation tables from the notes for these lines.
-- Working-capital movements in the cash flow statement are never income-statement values.
-- Exceptional or non-recurring items are filled only when the report explicitly labels an amount as such.
-- Template subtotals are calculated by the template. Prefer N/A over copying a reported subtotal into a component variable.
-- Absence is a valid answer.
-
-## Output format:
-Return a single JSON object matching the ExtractionResponse schema. Do not add anything outside the JSON object.
-"""
-```
-
 ## 2. prompts/user_prompt.py
 
 ```python
@@ -84,13 +31,21 @@ You are a senior credit analyst extracting structured financial data from annual
 1. Extract values for every comparative year present. Return one answer object per metric per year.
 2. Prefer consolidated financial statements when available. Use only consolidated figures and consolidated notes when they exist.
 3. Do not invent numbers. If a clear match cannot be found, return "N/A".
-4. Return numeric answers exactly as they appear, including thousand separators. Apply only the sign convention.
+4. Return numeric answers with the digits and thousand separators as printed, but apply the sign convention below instead of the report's own sign presentation.
 5. Always provide page_number, source_heading and source_text.
 6. Always produce an answer for every template variable.
    If not found: answer = "N/A", confidence = 0.0, page_number = -1, source_fields = [], formula = null, source_heading = null, source_text = null.
 7. Do not assign the same value to multiple unrelated metrics.
 8. Prefer the face of the primary consolidated statements over note breakdowns when both exist. When multiple similar lines exist, prefer the one that appears in the main statement and most closely matches the metric name.
 9. Apply the same logic to any annual report and any worksheet.
+
+## Sign convention:
+
+- Income statement: costs, expenses, losses, depreciation, amortisation, impairments, interest paid and taxes are returned in parentheses, e.g. "(1,234)", whether or not the report prints them that way. Revenue, income, gains and interest received are returned as positive numbers, e.g. "1,234".
+- Other worksheets: keep the sign as printed in the report.
+- Write negative numbers with parentheses, never with a minus sign.
+- A dash printed for a year in a table where the line exists means zero: return "0".
+- Formula operands are positive magnitudes, with the direction expressed only by + and -.
 
 ## How to use the template:
 
@@ -143,62 +98,6 @@ def build_validation_prompt(variable: str, description: str, context: str) -> st
         f"Context:\n{context}\n\n"
         "Does this context contain a clear line that matches this metric according to its Description?"
     )
-```
-
-## 4. graph/graph_workflow_model_A.py
-
-```python
-def build_graph():
-    workflow = StateGraph(FinancialGraphState)
-
-    workflow.add_node("read_creditlens_template", read_creditlens_template)
-    workflow.add_node("annual_report_parser", annual_report_parser)
-    workflow.add_node("source_language", source_language)
-    workflow.add_node("select_pages", select_pages)
-    workflow.add_node("connect_llm", connect_llm)
-    workflow.add_node("answer_questions", answer_questions)
-    workflow.add_node("confidence_refinement", confidence_refinement)
-    workflow.add_node("create_excel_output", create_excel_output)
-
-    workflow.add_edge(START, "read_creditlens_template")
-    workflow.add_edge("read_creditlens_template", "annual_report_parser")
-    workflow.add_edge("annual_report_parser", "source_language")
-    workflow.add_edge("source_language", "select_pages")
-    workflow.add_edge("select_pages", "connect_llm")
-    workflow.add_edge("connect_llm", "answer_questions")
-    workflow.add_edge("answer_questions", "confidence_refinement")
-    workflow.add_edge("confidence_refinement", "create_excel_output")
-    workflow.add_edge("create_excel_output", END)
-
-    return workflow.compile()
-```
-
-## 5. graph/graph_workflow_model_B.py
-
-```python
-def build_graph():
-    workflow = StateGraph(FinancialGraphState)
-
-    workflow.add_node("read_creditlens_template", read_creditlens_template)
-    workflow.add_node("annual_report_parser", annual_report_parser)
-    workflow.add_node("source_language", source_language)
-    workflow.add_node("select_pages", select_pages)
-    workflow.add_node("connect_llm", connect_llm)
-    workflow.add_node("rag_recovery", rag_recovery)
-    workflow.add_node("confidence_refinement", confidence_refinement)
-    workflow.add_node("create_excel_output", create_excel_output)
-
-    workflow.add_edge(START, "read_creditlens_template")
-    workflow.add_edge("read_creditlens_template", "annual_report_parser")
-    workflow.add_edge("annual_report_parser", "source_language")
-    workflow.add_edge("source_language", "select_pages")
-    workflow.add_edge("select_pages", "connect_llm")
-    workflow.add_edge("connect_llm", "rag_recovery")
-    workflow.add_edge("rag_recovery", "confidence_refinement")
-    workflow.add_edge("confidence_refinement", "create_excel_output")
-    workflow.add_edge("create_excel_output", END)
-
-    return workflow.compile()
 ```
 
 ## 6. nodes/rag_recovery.py (extracts all metrics)
