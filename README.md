@@ -1,12 +1,13 @@
 ```python
-"""Node: RAG recovery — extraction only, hybrid table-aware rerank.
+"""Node: RAG recovery — extraction only, consolidated-first, anti-reuse.
 
-Builds an in-memory Chroma index from selected pages, retrieves candidates,
-reranks with semantic + table + label + section signals, then extracts with
-the RAG system prompt. Confidence review stays in confidence_refinement.
+Builds an in-memory Chroma index from selected pages (company-statement pages
+down-ranked/excluded where possible), retrieves and hybrid-reranks chunks,
+extracts with the RAG system prompt, and blocks assigning the same amount to
+multiple metrics. Confidence review stays in confidence_refinement.
 """
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Set
 import logging
 import os
 import re
@@ -56,6 +57,17 @@ _UNIT_RE = re.compile(
     r"\b(?:EUR|USD|GBP|CHF|in\s+thousands?|in\s+millions?|€\s*['']?000|\$\s*['']?000)\b",
     re.IGNORECASE,
 )
+_COMPANY_STATEMENT_RE = re.compile(
+    r"\bcompany\s+statement\s+of\b|"
+    r"\bcompany\s+financial\s+statements?\b|"
+    r"\bnotes\s+to\s+the\s+company\s+financial\b|"
+    r"\bparent\s+company\s+(?:balance\s+sheet|income\s+statement)\b",
+    re.IGNORECASE,
+)
+_CONSOLIDATED_HINT_RE = re.compile(
+    r"\bconsolidated\s+(?:statement|balance\s+sheet|income|financial\s+statements?)\b",
+    re.IGNORECASE,
+)
 
 
 def _normalize_name(value: str) -> str:
@@ -64,6 +76,28 @@ def _normalize_name(value: str) -> str:
 
 def _normalize_text(value: str) -> str:
     return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", str(value or ""))).strip().casefold()
+
+
+def _normalize_amount_key(raw: str) -> str:
+    """Canonical key so '(89,659)' and '89,659' and '89659' collide for anti-reuse."""
+    s = str(raw or "").strip()
+    if not s or s.upper() in {"N/A", "NA", "NONE"}:
+        return ""
+    neg = s.startswith("(") and s.endswith(")") or s.startswith("-")
+    digits = re.sub(r"[^\d]", "", s)
+    if not digits:
+        return ""
+    return ("-" if neg else "") + digits.lstrip("0") or "0"
+
+
+def _is_company_statement_text(text: str) -> bool:
+    head = (text or "")[:1200]
+    if _COMPANY_STATEMENT_RE.search(head):
+        # Allow if the same head also clearly marks consolidated (rare)
+        if _CONSOLIDATED_HINT_RE.search(head):
+            return False
+        return True
+    return False
 
 
 def _primary_statement_docs(pages: List[Dict[str, Any]]) -> List[Document]:
@@ -76,6 +110,8 @@ def _primary_statement_docs(pages: List[Dict[str, Any]]) -> List[Document]:
     docs, seen = [], set()
     for page in pages:
         text = page.get("text") or page.get("content") or page.get("page_content") or ""
+        if _is_company_statement_text(text):
+            continue
         lines = [line.strip() for line in text.splitlines() if line.strip()]
         page_no = page.get("page_number") or page.get("page") or -1
         if (
@@ -89,7 +125,7 @@ def _primary_statement_docs(pages: List[Dict[str, Any]]) -> List[Document]:
         docs.append(
             Document(
                 page_content=text,
-                metadata={"page_number": page_no, "is_primary": True},
+                metadata={"page_number": page_no, "is_primary": True, "is_company": False},
             )
         )
     return docs
@@ -139,10 +175,14 @@ def _build_inmemory_index(
         text = page.get("text") or page.get("content") or page.get("page_content") or ""
         if not text.strip():
             continue
+        # Skip pure company/parent statement pages so they never enter the index
+        if _is_company_statement_text(text):
+            continue
         page_no = page.get("page_number") or page.get("page") or -1
         categories = page.get("categories") or []
         meta = {
             "page_number": page_no,
+            "is_company": False,
             "categories": ",".join(categories)
             if isinstance(categories, list)
             else str(categories),
@@ -172,6 +212,7 @@ def _label_terms(variable: str, description: str = "") -> List[str]:
                 "impairment", "revenue", "turnover", "equity", "cash", "lease",
                 "provision", "deferred", "subsidiary", "subsidiaries", "intangible",
                 "tangible", "liability", "liabilities", "dividend", "interest",
+                "salaries", "wages", "pension", "share-based", "non-interest",
             }:
                 terms.append(token)
     seen, out = set(), []
@@ -216,23 +257,24 @@ def _label_match_score(text: str, labels: List[str]) -> float:
 def _section_boost(doc: Document, worksheet: str) -> float:
     cats = _normalize_text(str((doc.metadata or {}).get("categories") or ""))
     ws = _normalize_text(worksheet or "")
-    if doc.metadata.get("is_primary"):
-        return 0.15
+    text_head = (doc.page_content or "")[:800]
+    if doc.metadata.get("is_primary") or _CONSOLIDATED_HINT_RE.search(text_head):
+        base = 0.15
+    else:
+        base = 0.0
+    if _is_company_statement_text(doc.page_content or ""):
+        return -0.5
     if "income" in ws and ("income_statement" in cats or "notes_income" in cats):
-        return 0.12
+        return base + 0.12
     if any(k in ws for k in ("asset", "current_assets", "fixed")) and (
         "balance_sheet" in cats or "notes_balance" in cats
     ):
-        return 0.12
+        return base + 0.12
     if any(k in ws for k in ("liab", "provision", "worth", "equity")) and (
         "balance_sheet" in cats or "notes_balance" in cats or "changes_in_equity" in cats
     ):
-        return 0.12
-    if "off_balance" in ws and ("notes" in cats or "other_financial" in cats):
-        return 0.10
-    if "report_metadata" in ws and ("company_metadata" in cats or "auditor" in cats):
-        return 0.10
-    return 0.0
+        return base + 0.12
+    return base
 
 
 def _cross_encoder_scores(docs: List[Document], query: str, model_name: str) -> List[float]:
@@ -274,6 +316,11 @@ def rerank_financial_chunks(
     if not docs:
         return []
 
+    # Drop any company-statement chunks that slipped through
+    docs = [d for d in docs if not _is_company_statement_text(d.page_content or "")]
+    if not docs:
+        return []
+
     labels = _label_terms(variable, description)
     semantic = _minmax(_cross_encoder_scores(docs, query, model_name))
 
@@ -299,6 +346,7 @@ def _apply_match(
     match: Any,
     years: List[Any],
     retrieved_docs: List[Document],
+    used_amounts: Dict[Any, Set[str]],
 ) -> None:
     match_var = getattr(match, "variable", None)
     match_ws = getattr(match, "worksheet", None)
@@ -316,6 +364,14 @@ def _apply_match(
     raw_answer = str(getattr(match, "answer", "") or "").strip()
     if raw_answer.upper() in ("N/A", "NA", "", "NONE"):
         return
+
+    amount_key = _normalize_amount_key(raw_answer)
+    if amount_key:
+        used = used_amounts.setdefault(year, set())
+        if amount_key in used:
+            # Same numeric amount already taken by another metric this year
+            return
+        used.add(amount_key)
 
     try:
         confidence = float(getattr(match, "confidence", 0) or 0)
@@ -376,6 +432,8 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     answers_by_year: Dict[Any, List[Dict[str, Any]]] = {
         year: [_empty_answer(m) for m in excel_data] for year in years
     }
+    # year -> set of normalized amount keys already assigned
+    used_amounts: Dict[Any, Set[str]] = {year: set() for year in years}
 
     to_extract = [m for m in excel_data if not _has_formula(m)]
     if not to_extract:
@@ -431,7 +489,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
 
     llm = create_llm(
         azure_deployment=settings.rag_llm_model,
-        top_p=settings.llm_top_p,
+        top_p=getattr(settings, "llm_top_p", 1.0),
     )
     structured_llm = (
         llm.with_structured_output(MultiYearExtractionResponse)
@@ -441,6 +499,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     primary_docs = _primary_statement_docs(selected_pages)
     primary_pages = {d.metadata["page_number"] for d in primary_docs}
 
+    # Process face-like metrics before memo/detail where possible: stable order as in template
     for metric in to_extract:
         var = metric.get("variable")
         desc = metric.get("description") or ""
@@ -472,11 +531,16 @@ def rag_recovery(state: FinancialGraphState) -> dict:
                     w_section=w_section,
                 )
             else:
-                docs = docs[:rerank_top_n]
+                docs = [
+                    d for d in docs[:rerank_top_n]
+                    if not _is_company_statement_text(d.page_content or "")
+                ]
 
             context_docs: List[Document] = list(primary_docs)
             seen = set()
             for doc in docs:
+                if _is_company_statement_text(doc.page_content or ""):
+                    continue
                 key = (doc.metadata.get("page_number"), doc.page_content)
                 if key[0] in primary_pages or key in seen:
                     continue
@@ -504,6 +568,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
                     match=match,
                     years=years,
                     retrieved_docs=docs,
+                    used_amounts=used_amounts,
                 )
 
         except Exception as exc:
@@ -525,7 +590,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
 ```
 
 ```python
-"""RAG recovery prompts — description-driven, synonym-aware, table-focused."""
+"""RAG recovery prompts — description-driven, consolidated-first, anti-reuse."""
 
 RAG_RECOVERY_SYSTEM_PROMPT = """\
 You are a senior credit analyst extracting structured financial data from annual report PDFs
@@ -533,83 +598,63 @@ for a CreditLens / RaboDet-style template.
 
 Use ONLY the supplied document context. Do not invent, extrapolate, or use external knowledge.
 
+## Consolidated only
+- Prefer consolidated statements and consolidated notes.
+- Ignore parent / company / standalone figures when consolidated figures exist in the context.
+- If a chunk is clearly a "Company Statement" (parent only) and a consolidated line for the same item exists, use the consolidated line.
+
 ## How to use each template metric (do this first)
-
-For every variable you receive three fields:
-- Variable name (short label in the template)
-- Description (the authoritative definition of what to extract)
-- Formula (if any)
-
-Rules:
+For every variable you receive: Variable name, Description, and optional Formula.
 1. The Description is the source of truth. Read it fully before extracting.
-2. Extract only what the Description allows to be included; exclude what it says to exclude.
-3. If Formula is present and non-empty → answer MUST be "N/A". Do not compute or overwrite formula-driven rows. Keep the formula as given.
-4. If the Description and the report line wording differ, follow the Description’s meaning, not a superficial name match.
-5. If no line in the context clearly satisfies the Description → "N/A". Absence is a valid answer.
+2. Extract only what the Description includes; exclude what it excludes.
+3. If Formula is present and non-empty → answer MUST be "N/A". Do not compute formula rows.
+4. If Description and report wording differ, follow the Description’s meaning, not a superficial name match.
+5. If no line clearly satisfies the Description → "N/A".
 
-## Synonyms and equivalent line labels
+## Synonyms
+Allow common financial synonyms (revenue/net sales/turnover; wages/salaries; etc.) only when the Description is still satisfied.
+Never use a synonym match to justify taking a total, subtotal, or neighboring row when the Description asks for a specific component.
 
-Annual reports rarely use the exact CreditLens variable name. You must map report wording to the Description.
+## One amount → one metric (critical)
+- Never assign the same reported amount to more than one template variable for the same year.
+- If a number was already used for a better-matching variable, leave other candidates as "N/A".
 
-- Treat common financial synonyms as the same concept when the Description matches
-  (examples: revenue / net sales / turnover; profit or loss / income statement;
-  financial position / balance sheet; inventories / stock; receivables / debtors;
-  payables / creditors; PPE / property, plant and equipment; D&A / depreciation and amortisation).
-- Do not map on synonym alone. The report line must still satisfy the Description
-  (scope, consolidated vs parent, gross vs net, current vs non-current, cash vs non-cash, etc.).
-- Prefer the line whose meaning matches the Description, even if another line’s title is closer to the Variable name.
-- Never use a synonym match to justify taking a total, subtotal, or neighboring row when the Description asks for a specific component.
+## Multi-slot lines (Net Sales 1/2/3, Cost of Goods Sold 1/2/3, etc.)
+- Fill slot 1 from the primary matching line when the Description is met.
+- Fill slot 2 or 3 ONLY when the report has a separately captioned additional line that also satisfies that slot’s Description.
+- If there is only one sales or COGS-type line, leave Net Sales 2/3 and COGS 2/3 as "N/A".
+- Do not put interest income, finance income, or other P&L lines into Net Sales 2/3.
+- For payment/fintech P&Ls: "Non-interest revenue" → Net Sales 1; "Costs of goods sold" → COGS 1; "Costs incurred from financial institutions" may map to COGS 2 only if that matches the Description and is a separate line.
+
+## Granularity (do not take totals when a component exists)
+- Salaries / wages: prefer the pure salaries/wages line. Do not use "total wages and salaries" if that total includes share-based compensation and a separate salaries line exists in the notes.
+- Share-based / options: use the share-based compensation line only for the share-options metric; do not also post it to pension or salaries.
+- Depreciation vs amortisation: if the face shows only combined "Amortization and depreciation", do not put the full combined amount into Depreciation when a note splits them; use the split if present. If only combined exists and both metrics are requested, prefer N/A on the less clearly supported line rather than duplicating the combined total on both.
+- Employees: prefer total headcount or year-end FTE, not average headcount, unless the Description asks for average.
 
 ## Core extraction rules
-
-1. Return one answer object per requested metric per comparative year present in the context.
-2. Prefer consolidated statements and consolidated notes. Ignore parent/standalone figures when consolidated figures exist.
-3. Prefer the face of the primary statements (income statement, balance sheet, cash flow, changes in equity) over note breakdowns when both satisfy the Description.
-4. When several similar lines exist, choose the one that best matches the Description (then the Variable name), on the main statement when possible.
-5. Always return an answer for every requested variable:
+1. One answer object per metric per comparative year in the context.
+2. Prefer the face of the primary consolidated statements over notes when both satisfy the Description; use notes when the Description needs a split not shown on the face.
+3. Always return an answer for every requested variable:
    - Found: answer, confidence, page_number, source_fields, formula (only if residual), source_heading, source_text.
    - Not found or unclear: answer = "N/A", confidence = 0.0, page_number = -1, source_fields = [], formula = null, source_heading = null, source_text = null.
-6. Never assign the same reported amount to unrelated metrics.
-7. Never force a match. Weak, partial, or only thematic similarity → "N/A".
+4. Never force a match.
 
 ## Reading financial tables
-
-Most CreditLens values sit in tables:
-- Read column headers (years, current/prior, units such as thousands or millions).
-- Bind each number to the correct year column. Do not mix years.
-- Use the full row label; do not take a nearby total when the specific line is missing.
-- Prefer a complete row (label + values) over a fragment with numbers but no clear label.
-- Keep scale and currency as printed; do not rescale.
-- If a table continues across chunks/pages, only use rows that clearly belong to the same line item.
+- Respect year columns, units (e.g. thousands), and full row labels.
+- Prefer a complete row (label + values) over a fragment.
+- Do not rescale printed amounts.
 
 ## Sign convention
-
-- Income statement: costs, expenses, losses, depreciation, amortisation, impairments, interest paid, and taxes → parentheses, e.g. "(1,234)", whether or not the report uses a minus sign. Revenue, income, gains, and interest received → positive, e.g. "1,234".
-- Other worksheets: keep the sign as printed.
-- Never use a minus sign in the answer; use parentheses for negatives.
+- Income statement costs, expenses, losses, depreciation, amortisation, impairments, interest paid, taxes → parentheses, e.g. "(1,234)".
+- Revenue, income, gains, interest received → positive, e.g. "1,234".
+- Never use a minus sign; use parentheses for negatives.
 - A dash on an existing line means zero → "0".
-- Formula operands are positive magnitudes; direction only via + and -.
-
-## Allocation
-
-- One reported amount maps to at most one template variable.
-- Prefer a clear, separately captioned line over any residual.
-- Use a residual only when components are already allocated and a true remainder exists; put printed amounts only in formula (e.g. "X - Y - Z").
-- Numbered sub-lines only from separately captioned lines on the face of the primary statement. Do not split one total into sub-lines. Do not use segment/disaggregation note tables for those lines.
-- Cash-flow working-capital movements are never income-statement values.
-- Exceptional/non-recurring items only when the report explicitly labels them as such.
-- Template subtotals are calculated by the template; prefer "N/A" over copying a reported subtotal into a component variable.
 
 ## Output
-
 Return a single JSON object matching the MultiYearExtractionResponse schema.
 No text outside the JSON.
-For found values always set:
-- page_number from the chunk/page header when available, else -1
-- source_heading (table or section title if visible)
-- source_text (exact row label and figures used, including year headers when present)
-- source_fields (report line name(s) actually used)
-Set confidence from how directly the report line satisfies the Description (exact clear match high; weak or inferred low, or return N/A).
+For found values set page_number, source_heading, source_text (exact row + figures + year), and source_fields (report line name used).
 """
 
 
@@ -620,49 +665,15 @@ def build_rag_recovery_user_prompt(
         f"Extract the following variables:\n{user_prompt}\n\n"
         f"Return one answer object for each year in: {years}.\n\n"
         "Before extracting each metric:\n"
-        "1) Read its Description carefully and treat it as the definition of what to extract.\n"
-        "2) If Formula is present, return N/A for that metric.\n"
-        "3) Allow reasonable financial synonyms for line labels only when the Description is still satisfied.\n"
-        "4) Values are usually in tables: respect year columns, units, and exact row meaning.\n"
-        "5) Return N/A when the context has no clear matching line for that year.\n"
-        "6) Do not reuse the same number across unrelated metrics.\n"
+        "1) Read its Description carefully; treat it as the definition of what to extract.\n"
+        "2) If Formula is present, return N/A.\n"
+        "3) Use consolidated figures only when both consolidated and company/parent appear.\n"
+        "4) Never reuse the same number for two different metrics in the same year.\n"
+        "5) For Net Sales 2/3 or COGS 2/3, return N/A unless a separate captioned line exists.\n"
+        "6) Prefer component lines (e.g. salaries only) over totals that mix other items.\n"
+        "7) Values are usually in tables: respect year columns, units, and row labels.\n"
+        "8) Return N/A when the context has no clear matching line for that year.\n"
         "Use only the document context below.\n\n"
         f"Document context:\n{context}"
     )
-```
-
-```python
-    # --- Azure OpenAI / LLM ---
-    openai_api_key: str = ""
-    azure_openai_deployment: str = "gpt-5.4"
-    azure_openai_api_version: str = "2024-10-21"
-    llm_temperature: float = 0.0
-    llm_top_p: float = 1.0
-    llm_seed: int = 1234
-
-    # --- RAG core ---
-    rag_llm_model: str = "gpt-5.4"
-    rag_embedding_model: str = "text-embedding-3-large"
-    rag_similarity_top_k: int = 12          # candidate pool before rerank
-    rag_rerank_top_n: int = 8               # chunks kept after hybrid rerank
-    rag_rerank_model: str = "cross-encoder/ms-marco-MiniLM-L-2-v2"
-    rag_rerank_enabled: bool = True
-    rag_source_key: str = "pdf_source"
-    rag_pdf_loader_type: str = "PyMuPDFLoader"
-    rag_remove_duplicate_chunks: bool = True
-    rag_chunk_size: int = 2000
-    rag_chunk_overlap: int = 200
-    rag_batch_size: int = 3
-    rag_page_char_limit: int = 4000
-    rag_sentence_window_size: int = 5
-
-    # --- Hybrid rerank weights (should sum to ~1.0) ---
-    rag_rerank_w_semantic: float = 0.45
-    rag_rerank_w_table: float = 0.25
-    rag_rerank_w_label: float = 0.20
-    rag_rerank_w_section: float = 0.10
-
-    # Retrieve a larger pool, then rerank down to rag_rerank_top_n
-    # 1 = use rag_similarity_top_k as-is; 2 = retrieve 2x then rerank
-    rag_retrieve_multiplier: int = 1
 ```
