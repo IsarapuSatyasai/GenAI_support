@@ -103,6 +103,108 @@ def build_validation_prompt(variable: str, description: str, context: str) -> st
 ## 6. nodes/rag_recovery.py (extracts all metrics)
 
 ```python
+"""Node: RAG recovery for all metrics.
+
+Builds a temporary in-memory Chroma index from the selected pages.
+Extracts every non-formula metric. Starts all answers as N/A and
+overwrites only when validation passes and a clear value is found.
+"""
+
+from typing import Any, Dict, List, Optional
+import logging
+import time
+import os
+from collections import defaultdict
+
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_community.vectorstores import Chroma
+from langchain_openai import AzureOpenAIEmbeddings
+from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.documents import Document
+from sentence_transformers import CrossEncoder
+from pydantic import BaseModel
+
+from custom_lcel_components.llm import create_llm
+from graph.graph_state import FinancialGraphState
+from config import get_settings
+from prompts.user_prompt import get_user_prompt
+from prompts.rag_recovery_prompt import (
+    RAG_RECOVERY_SYSTEM_PROMPT,
+    RAG_VALIDATION_SYSTEM_PROMPT,
+    build_rag_recovery_user_prompt,
+    build_validation_prompt,
+)
+from models import MultiYearExtractionResponse
+
+logger = logging.getLogger(__name__)
+
+class ValidationResponse(BaseModel):
+    supported: bool
+    reason: str
+
+def _is_na(answer: Dict[str, Any]) -> bool:
+    val = str(answer.get("answer", "")).strip().upper()
+    try:
+        conf = float(answer.get("confidence", 0) or 0)
+    except (TypeError, ValueError):
+        conf = 0.0
+    return val in ("N/A", "NA", "", "NONE") or conf == 0.0
+
+def _has_formula(metric_meta: Dict[str, Any]) -> bool:
+    formula = metric_meta.get("formula")
+    return formula is not None and str(formula).strip() not in ("", "None", "null")
+
+def _build_inmemory_index(
+    selected_pages: List[Dict[str, Any]],
+    embedding_model: AzureOpenAIEmbeddings,
+    chunk_size: int,
+    chunk_overlap: int,
+    page_char_limit: int,
+) -> Optional[Chroma]:
+    docs = []
+    recursive_splitter = RecursiveCharacterTextSplitter(
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+        separators=["\n\n", "\n", ". ", " ", ""],
+    )
+    for page in selected_pages:
+        text = page.get("text") or page.get("content") or ""
+        if not text.strip():
+            continue
+        page_no = page.get("page_number") or page.get("page") or -1
+        meta = {"page_number": page_no}
+        if len(text) <= page_char_limit:
+            docs.append(Document(page_content=text, metadata=meta))
+        else:
+            splits = recursive_splitter.create_documents([text], metadatas=[meta])
+            docs.extend(splits)
+    if not docs:
+        return None
+    return Chroma.from_documents(docs, embedding_model)
+
+def _rerank(docs: List[Document], query: str, model_name: str, top_n: int) -> List[Document]:
+    if not docs:
+        return docs
+    try:
+        model = CrossEncoder(model_name)
+        pairs = [(query, d.page_content) for d in docs]
+        scores = model.predict(pairs)
+        scored = list(zip(docs, scores))
+        scored.sort(
+            key=lambda x: (float(x[1]), x[0].metadata.get("page_number", 0)),
+            reverse=True
+        )
+        return [d for d, _ in scored[:top_n]]
+    except Exception:
+        return sorted(
+            docs,
+            key=lambda d: d.metadata.get("page_number", 0),
+            reverse=True
+        )[:top_n]
+
+def _normalize_value(val: str) -> str:
+    return "".join(c for c in str(val) if c.isdigit() or c in ".,-()")
+
 def rag_recovery(state: FinancialGraphState) -> dict:
     excel_data = state.get("excel_data", [])
     selected_pages = state.get("selected_pages", [])
