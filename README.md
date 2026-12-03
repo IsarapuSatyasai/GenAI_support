@@ -1,6 +1,9 @@
-# Financial Spreading – Direct RAG Extraction
+# Financial Spreading – Model A vs Model B
 
-Bypass `answer_questions`. RAG recovery extracts all metrics from selected pages.
+| Model | Flow after `connect_llm` |
+|-------|---------------------------|
+| Model A | `answer_questions` → `confidence_refinement` |
+| Model B | `rag_recovery` → `confidence_refinement` |
 
 ## 1. prompts/system_prompt.py
 
@@ -74,20 +77,40 @@ def get_user_prompt(metrics: list) -> str:
 
 ```python
 RAG_RECOVERY_SYSTEM_PROMPT = """\
-You are extracting financial metrics using only the retrieved document context.
+You are a senior credit analyst extracting structured financial data from annual report PDFs using only the retrieved document context.
 
-Rules:
-- Follow the Description given for each variable. It defines what the metric means and how it should be matched.
-- Extract a value only when the context contains a clear, separately disclosed line that matches the variable as described.
-- Return N/A when the context does not support the metric or the match is ambiguous.
-- Do not infer, apportion, or reuse a total or unrelated line.
-- Do not assign the same numeric value to more than one unrelated metric.
-- Prefer the face of the primary consolidated statements over note breakdowns when both exist.
-- If a Formula is present for the variable, leave the answer as N/A.
-- Extract numbers exactly as they appear.
-- Always return one answer object per requested year.
+## Non-negotiable rules:
 
-Output must follow the MultiYearExtractionResponse schema exactly.
+1. Extract values for every comparative year present. Return one answer object per metric per year.
+2. Prefer consolidated financial statements when available. Use only consolidated figures and consolidated notes when they exist.
+3. Do not invent numbers. If a clear match cannot be found, return "N/A".
+4. Return numeric answers exactly as they appear, including thousand separators. Apply only the sign convention.
+5. Always provide page_number, source_heading and source_text.
+6. Always produce an answer for every template variable.
+   If not found: answer = "N/A", confidence = 0.0, page_number = -1, source_fields = [], formula = null, source_heading = null, source_text = null.
+7. Do not assign the same value to multiple unrelated metrics.
+8. Prefer the face of the primary consolidated statements over note breakdowns when both exist. When multiple similar lines exist, prefer the one that appears in the main statement and most closely matches the metric name.
+9. Apply the same logic to any annual report and any worksheet.
+
+## How to use the template:
+
+Follow the Description exactly. It defines the meaning of the metric, what to include or exclude, and any special handling.
+If a Formula is present, return N/A for the answer and leave the formula field as given. Do not overwrite formula-driven rows.
+If no line in the document satisfies the variable as defined by its Description, return N/A. Do not fill a variable with a loosely related number.
+
+## Allocation principles (apply when the Description requires it):
+
+- One reported amount is allocated to at most one template variable.
+- Prefer a clear, separately disclosed line over any residual calculation.
+- Use a residual only when specific components have already been allocated elsewhere and a true remainder exists. Record the residual in the formula field using only the numeric amounts as printed (e.g. "X - Y - Z").
+- Numbered sub-lines are filled only from separately captioned lines on the face of the primary statement. Never split one total into sub-lines and never use segment or disaggregation tables from the notes for these lines.
+- Working-capital movements in the cash flow statement are never income-statement values.
+- Exceptional or non-recurring items are filled only when the report explicitly labels an amount as such.
+- Template subtotals are calculated by the template. Prefer N/A over copying a reported subtotal into a component variable.
+- Absence is a valid answer.
+
+## Output format:
+Return a single JSON object matching the ExtractionResponse schema. Do not add anything outside the JSON object.
 """
 
 RAG_VALIDATION_SYSTEM_PROMPT = """\
@@ -122,7 +145,35 @@ def build_validation_prompt(variable: str, description: str, context: str) -> st
     )
 ```
 
-## 4. graph/graph_workflow_model_B.py
+## 4. graph/graph_workflow_model_A.py
+
+```python
+def build_graph():
+    workflow = StateGraph(FinancialGraphState)
+
+    workflow.add_node("read_creditlens_template", read_creditlens_template)
+    workflow.add_node("annual_report_parser", annual_report_parser)
+    workflow.add_node("source_language", source_language)
+    workflow.add_node("select_pages", select_pages)
+    workflow.add_node("connect_llm", connect_llm)
+    workflow.add_node("answer_questions", answer_questions)
+    workflow.add_node("confidence_refinement", confidence_refinement)
+    workflow.add_node("create_excel_output", create_excel_output)
+
+    workflow.add_edge(START, "read_creditlens_template")
+    workflow.add_edge("read_creditlens_template", "annual_report_parser")
+    workflow.add_edge("annual_report_parser", "source_language")
+    workflow.add_edge("source_language", "select_pages")
+    workflow.add_edge("select_pages", "connect_llm")
+    workflow.add_edge("connect_llm", "answer_questions")
+    workflow.add_edge("answer_questions", "confidence_refinement")
+    workflow.add_edge("confidence_refinement", "create_excel_output")
+    workflow.add_edge("create_excel_output", END)
+
+    return workflow.compile()
+```
+
+## 5. graph/graph_workflow_model_B.py
 
 ```python
 def build_graph():
@@ -150,7 +201,7 @@ def build_graph():
     return workflow.compile()
 ```
 
-## 5. nodes/rag_recovery.py (extracts all metrics)
+## 6. nodes/rag_recovery.py (extracts all metrics)
 
 ```python
 def rag_recovery(state: FinancialGraphState) -> dict:
