@@ -1,4 +1,5 @@
 ### RAG RECOVERY PROMPT
+
 ```python
 from typing import Optional
 
@@ -42,34 +43,37 @@ For found values set page_number, source_heading, source_text (exact row + figur
 
 INCOME_STATEMENT_RULES = """\
 ## Worksheet rules (Income Statement)
-- Sign convention: every cost, expense, loss, salary, pension cost, share-based compensation, other labour cost, lease payment, general cost, depreciation, amortisation, impairment, interest paid, and tax MUST be in parentheses, e.g. "(1,234)", even when printed as a positive number in a note table. Revenue, income, gains, and interest received are positive.
+- Strict sign enforcement (override cash-flow or note formatting):
+  - Every cost, expense, loss, salary, pension cost, share-based compensation (equity-settled or cash-settled), other labour cost, lease payment, general cost, depreciation, amortisation, impairment, interest paid, and tax MUST be wrapped in parentheses, e.g. "(34,786)", even if extracted from a Cash Flow Statement or note table where expenses are printed as positive numbers.
+  - Revenue, income, gains, and interest received are positive.
 - Gross revenue & multi-slot lines (Net Sales 1/2/3, Cost of Goods Sold 1/2/3):
   - Prefer gross operating revenue (e.g. "Revenue", "Non-interest revenue") over net revenue whenever direct costs are reported separately on the face.
-  - Ignore boilerplate "As above if there is more than one product line or division". Fill slot 1 from the primary gross line; fill slot 2/3 whenever the face has a separately captioned additional revenue or direct-cost line (e.g. "Costs of goods sold" → Cost of Goods Sold 1; a second direct-cost line such as "Costs incurred from financial institutions" → Cost of Goods Sold 2). Leave unused slots "N/A".
+  - Ignore boilerplate "As above if there is more than one product line or division". Fill slot 1 from the primary gross line; fill slot 2/3 whenever the face has a separately captioned additional revenue or direct-cost line (e.g. "Non-interest revenue" → Net Sales 1; "Costs of goods sold" → Cost of Goods Sold 1; a second direct-cost line such as "Costs incurred from financial institutions" → Cost of Goods Sold 2). Leave unused slots "N/A".
   - Never put finance/interest income or operating expenses (labour, general costs, D&A) into Net Sales 2/3 or Cost of Goods Sold 2/3.
 - Operating expenses & residual General Costs:
-  - Extract subcontracted/third-party contractor costs ("3rd Party Svc's (Sub-Contr Work)") and short-term/low-value operating lease expenses ("Operating Lease payments") into their own rows from the notes.
-  - For "General Costs", take total "Other operating expenses" (or equivalent) NET of any components already extracted into separate rows (such as contractor/3rd-party services and operating lease payments) so nothing is double-counted.
-  - Do not extract trade-receivable loss-allowance movements from balance sheet notes into "Operational Provisions - cash" unless a dedicated operating provision line is recognized on the P&L.
-- Employee benefits & labour reconciliation (use the consolidated employee benefits note):
-  - "Salaries": pure salaries and wages line only.
-  - "Pension Costs & Empl Benefit - cash": actual recognized pension expense for the reporting year (e.g. defined contribution plans)—never use forward-looking "expected contributions".
+  - Always extract subcontracted/third-party contractor costs (e.g. "Contractor costs", subcontracted work) into "3rd Party Svc's (Sub-Contr Work)" and short-term/low-value operating lease expenses into "Operating Lease payments" from their respective notes.
+  - For "General Costs", take total "Other operating expenses" NET of any components belonging to separate template rows (specifically contractor/3rd-party services and operating lease payments) so nothing is double-counted or omitted.
+  - Do not extract balance-sheet trade-receivable loss-allowance movements into "Operational Provisions - cash" unless a dedicated operating provision line appears on the P&L.
+- Employee benefits & labour split (never absorb pension into Other Labour Costs):
+  - "Salaries": pure "Salaries and wages" line from the employee benefits note.
+  - "Pension Costs & Empl Benefit - cash": actual recognized pension expense for the reporting year (e.g. "Pension costs - defined contribution plans") from the employee benefits note—never forward-looking "expected contributions".
   - "Pension Costs & Empl Benefit - non-cash": only if a separate non-cash pension/defined-benefit expense is disclosed; never post share-based compensation here; otherwise "N/A".
-  - "Share Options & Assoc Costs - non-cash": equity-settled share-based compensation expense only.
-  - "Other Labour Costs": sum of all remaining consolidated employee benefit costs not spread above (e.g. social security charges plus cash-settled share-based compensation or other staff costs) so that Salaries + Pension + Share Options + Other Labour Costs reconcile to total employee benefit expense on the face. Never use Management/Supervisory Board remuneration disclosures.
+  - "Share Options & Assoc Costs - non-cash": equity-settled share-based compensation expense only, formatted in parentheses e.g. "(34,786)".
+  - "Other Labour Costs": social security charges plus any remaining non-pension, non-equity-settled employee benefit costs (e.g. cash-settled share-based compensation) from the employee benefits note. NEVER use the combined face line "Social securities and pension costs" because pension belongs in "Pension Costs & Empl Benefit - cash", and NEVER use Management/Supervisory Board remuneration disclosures.
 - Depreciation vs. Amortisation:
   - Never use a combined "Amortization and depreciation" face line for "Depreciation" when "Amortization" is extracted separately.
-  - "Depreciation" = PPE depreciation + Right-of-Use (ROU) asset depreciation (from the cash flow statement or PPE/Lease notes); "Amortization" = intangible asset amortization only.
-- Finance income, expense netting & Other financial results split:
-  - "Interest Received - cash" / "Interest Paid - cash": operating interest income and interest expense from the face/cash flow statement.
-  - "Income from Other Finan Assets - cash": net cash finance income from central/commercial banks or other financial assets (i.e. Finance income + Finance expense when those are separate from operating Interest income/expense). Do not use minor discretionary dividends already included in "Other Income".
-  - "Income from Other Finan Assets - non-cash": non-cash fair-value re-measurement of financial assets (e.g. FVPL) from the "Other financial results" note—never put bank interest income here.
-  - "Forex Gains" / "Forex Losses" and "Extraordinary Losses - cash": extract the specific FX exchange gain/loss and derivative/other fair-value re-measurement lines from the "Other financial results" note rather than taking a net face subtotal.
+  - "Depreciation" = PPE depreciation + Right-of-Use (ROU) asset depreciation (from the cash flow statement or PPE/Lease notes), in parentheses; "Amortization" = intangible asset amortization only, in parentheses.
+- Finance income netting & Other financial results split (do not use net face subtotal):
+  - "Interest Received - cash" / "Interest Paid - cash": operating interest income and interest expense from the face or cash flow statement.
+  - "Income from Other Finan Assets - cash": net cash finance income from central/commercial banks or other financial assets (i.e. "Finance income" minus "Finance expense" when reported separately from operating Interest income/expense). Do not use minor discretionary dividends already included in "Other Income".
+  - "Income from Other Finan Assets - non-cash": ONLY the non-cash fair-value re-measurement gain/loss on financial assets (e.g. "Other financial assets at FVPL") from the "Other financial results" note—NEVER extract the net "Other financial results" face subtotal and NEVER put bank interest income here.
+  - "Extraordinary Losses - cash": non-operating derivative/financial-liability fair-value re-measurement losses (e.g. "Derivative liabilities" fair-value loss in the "Other financial results" note).
+  - "Forex Gains" / "Forex Losses": extract the primary net exchange gain or loss line from the "Other financial results" note (e.g. "Exchange (losses)/gains")—do not extract isolated currency-translation text snippets if a consolidated FX line exists in the note table.
 - Taxes, below-the-line & memo items:
-  - Split "Income Tax - cash" (current income tax expense) and "Income Tax - non-cash" (deferred income tax expense) from the income tax note.
+  - Split "Income Tax - cash" (current income tax expense) and "Income Tax - non-cash" (deferred income tax expense) from the income tax note, both in parentheses.
   - "Adjustment to Retained Earnings": leave "N/A" unless an explicit P&L-to-retained-earnings adjustment is disclosed; do not pull generic Statement of Changes in Equity "Adjustments".
-  - "Number of Employees": extract year-end total headcount (not average headcount or FTEs) unless the Description specifically asks for average or FTE.
-  - Leave calculated subtotal rows as "N/A" if requested.
+  - "Number of Employees": extract year-end total headcount (look in the workforce/headcount per office/region table, NOT average headcount and NOT FTEs) unless the Description specifically asks for average or FTE.
+  - Leave calculated subtotal rows ("GROSS INCOME", "Sustainable EBITDA", "EBITDA", "EBIT", "EBT", "NET INCOME BEFORE EXTRAORDINARIES", "NET INCOME", "DIVIDENDS AND ADJUSTMENTS") as "N/A".
 """
 
 _WORKSHEET_RULES = {
@@ -77,9 +81,9 @@ _WORKSHEET_RULES = {
 
     "Fixed_and_NonCurrent_Assets": """\
 ## Worksheet rules (Fixed & Non-Current Assets)
-- Extract net carrying amounts as at year-end from the Consolidated Balance Sheet (non-current assets) or corresponding notes.
+- Extract net carrying amounts as at year-end from the Consolidated Balance Sheet (non-current assets) and corresponding notes.
 - Weak/generic descriptions:
-  - "Other" (Intangibles): non-goodwill intangibles such as software, capitalized development costs, licenses, or customer relationships.
+  - "Other" (Intangibles): non-goodwill intangible assets such as software, capitalized development costs, licenses, or customer relationships.
   - "Other Tangible Assets": tangible fixed assets not spread in Land/Buildings/Plant & Equipment, including right-of-use (ROU) assets if no dedicated lease-asset row exists.
   - "Other Long Term Financial Assets": non-current financial assets, long-term investments, equity investments (FVOCI/FVTPL), security deposits, and non-current contract/financial receivables.
   - "Prepayment for Fixed Assets": advance payments or deposits for property, plant, equipment, or intangibles.
@@ -87,7 +91,7 @@ _WORKSHEET_RULES = {
 
     "Current_Assets": """\
 ## Worksheet rules (Current Assets)
-- Extract year-end carrying amounts from the Consolidated Balance Sheet (current assets) or corresponding notes.
+- Extract year-end carrying amounts from the Consolidated Balance Sheet (current assets) and corresponding notes.
 - Weak/generic descriptions:
   - "Other Receivables": non-trade receivables such as receivables from financial institutions, merchants, VAT/other taxes, or accrued income.
   - "Tax refund": current income tax assets / current tax receivables expected within 12 months.
@@ -184,6 +188,7 @@ def build_rag_recovery_user_prompt(
         f"Document context:\n{context}"
     )
 ```
+
 ### RAG RECOVERY NODE
 
 ```python
