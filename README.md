@@ -1,4 +1,5 @@
 ### RAG RECOVERY NODE
+
 ```python
 from typing import Any, Dict, List, Optional, Tuple, Set
 import logging
@@ -32,7 +33,7 @@ from nodes.answer_questions import (
 
 logger = logging.getLogger(__name__)
 
-TEST_SHEET = None
+TEST_SHEET = "Income_Statement"
 
 _YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 _NUMBER_RE = re.compile(
@@ -65,6 +66,33 @@ _CONSOLIDATED_HINT_RE = re.compile(
     r"\bconsolidated\s+(?:statement|balance\s+sheet|income|financial\s+statements?)\b",
     re.IGNORECASE,
 )
+
+_WORKSHEET_PRIMARY_TYPES = {
+    "Income_Statement": ("income", "profit", "comprehensive income"),
+    "Fixed_and_NonCurrent_Assets": ("financial position", "balance sheet"),
+    "Current_Assets": ("financial position", "balance sheet"),
+    "Net_Worth": ("financial position", "balance sheet", "changes in equity"),
+    "Other_Risk_Bearing_Capital": ("financial position", "balance sheet"),
+    "Provisions": ("financial position", "balance sheet"),
+    "Long_Term_Liabilities": ("financial position", "balance sheet"),
+    "Current_Liabilities": ("financial position", "balance sheet"),
+    "Off_Balance_Sheet_Liabilities": (),
+    "report_metadata": (),
+}
+
+_DOMAIN_TERMS = {
+    "goodwill", "inventory", "inventories", "receivable", "receivables",
+    "payable", "payables", "depreciation", "amortisation", "amortization",
+    "impairment", "revenue", "turnover", "equity", "cash", "lease",
+    "provision", "provisions", "deferred", "subsidiary", "subsidiaries",
+    "intangible", "tangible", "liability", "liabilities", "dividend",
+    "interest", "salaries", "wages", "pension", "share-based",
+    "non-interest", "social", "security", "right-of-use", "headcount",
+    "employees", "contractor", "subcontracted", "third-party", "bank",
+    "central", "subordinated", "guarantee", "guarantees", "commitment",
+    "commitments", "contingency", "contingencies", "borrowing", "borrowings",
+    "currency", "auditor", "ifrs", "gaap",
+}
 
 
 def _normalize_name(value: str) -> str:
@@ -141,6 +169,23 @@ def _primary_statement_docs(pages: List[Dict[str, Any]]) -> List[Document]:
     return docs
 
 
+def _primary_docs_for_worksheet(primary_docs: List[Document], worksheet: str) -> List[Document]:
+    hints = _WORKSHEET_PRIMARY_TYPES.get(worksheet)
+    if hints is None:
+        return primary_docs
+    if not hints:
+        return []
+    matched = []
+    for doc in primary_docs:
+        first_line = next(
+            (ln.strip().lower() for ln in (doc.page_content or "").splitlines() if ln.strip()),
+            "",
+        )
+        if any(h in first_line for h in hints):
+            matched.append(doc)
+    return matched
+
+
 @lru_cache(maxsize=2)
 def _reranker(model_name: str):
     return CrossEncoder(model_name)
@@ -152,11 +197,10 @@ def _has_formula(metric_meta: Dict[str, Any]) -> bool:
 
 
 def _is_calculated_subtotal(metric_meta: Dict[str, Any]) -> bool:
-    if _has_formula(metric_meta):
-        return True
-    return (
-        metric_meta.get("worksheet") == "Income_Statement"
-        and _normalize_name(metric_meta.get("variable")) == "net income before extraordinaries"
+    if metric_meta.get("worksheet") != "Income_Statement":
+        return False
+    return _has_formula(metric_meta) or (
+        _normalize_name(metric_meta.get("variable")) == "net income before extraordinaries"
     )
 
 
@@ -224,16 +268,7 @@ def _label_terms(variable: str, description: str = "") -> List[str]:
     desc = _normalize_text(description)
     if desc:
         for token in re.findall(r"[a-z][a-z\-/]{3,}", desc):
-            if token in {
-                "goodwill", "inventory", "inventories", "receivable", "receivables",
-                "payable", "payables", "depreciation", "amortisation", "amortization",
-                "impairment", "revenue", "turnover", "equity", "cash", "lease",
-                "provision", "deferred", "subsidiary", "subsidiaries", "intangible",
-                "tangible", "liability", "liabilities", "dividend", "interest",
-                "salaries", "wages", "pension", "share-based", "non-interest",
-                "social", "security", "right-of-use", "headcount", "employees",
-                "contractor", "subcontracted", "third-party", "bank", "central",
-            }:
+            if token in _DOMAIN_TERMS:
                 terms.append(token)
     seen, out = set(), []
     for x in terms:
@@ -244,11 +279,9 @@ def _label_terms(variable: str, description: str = "") -> List[str]:
 
 
 def _build_retrieval_query(variable: str, worksheet: str, description: str) -> str:
-    parts = [variable or "", (worksheet or "").replace("_", " ")]
-    desc_clean = re.sub(r"\s+", " ", str(description or "")).strip()
-    if desc_clean:
-        parts.append(desc_clean[:200])
-    return " ".join(p for p in parts if p).strip()
+    base = [variable or "", (worksheet or "").replace("_", " ")]
+    extra = [t for t in _label_terms(variable, description) if t != _normalize_text(variable)][:4]
+    return " ".join(p for p in base + extra if p).strip()
 
 
 def _table_structure_score(text: str) -> float:
@@ -286,19 +319,20 @@ def _section_boost(doc: Document, worksheet: str) -> float:
     cats = _normalize_text(str((doc.metadata or {}).get("categories") or ""))
     ws = _normalize_text(worksheet or "")
     text_head = (doc.page_content or "")[:800]
-    if doc.metadata.get("is_primary") or _CONSOLIDATED_HINT_RE.search(text_head):
-        base = 0.15
-    else:
-        base = 0.0
     if _is_company_statement_text(doc.page_content or ""):
         return -0.5
+    base = 0.15 if (doc.metadata.get("is_primary") or _CONSOLIDATED_HINT_RE.search(text_head)) else 0.0
+    if "metadata" in ws and ("company_metadata" in cats or "auditor_report" in cats):
+        return base + 0.15
     if "income" in ws and ("income_statement" in cats or "notes_income" in cats):
+        return base + 0.12
+    if "off_balance" in ws and ("notes_balance" in cats or "other_financial_notes" in cats):
         return base + 0.12
     if any(k in ws for k in ("asset", "current_assets", "fixed")) and (
         "balance_sheet" in cats or "notes_balance" in cats
     ):
         return base + 0.12
-    if any(k in ws for k in ("liab", "provision", "worth", "equity")) and (
+    if any(k in ws for k in ("liab", "provision", "worth", "equity", "capital")) and (
         "balance_sheet" in cats or "notes_balance" in cats or "changes_in_equity" in cats
     ):
         return base + 0.12
@@ -391,7 +425,7 @@ def _apply_match(
     match: Any,
     years: List[Any],
     retrieved_docs: List[Document],
-    used_amounts: Dict[Any, Set[str]],
+    used_amounts: Dict[Tuple[Any, str], Set[str]],
     source_link: str,
 ) -> None:
     match_var = getattr(match, "variable", None)
@@ -411,9 +445,10 @@ def _apply_match(
     if str(raw_answer).upper() in ("N/A", "NA", "", "NONE"):
         return
 
+    worksheet = metric.get("worksheet") or ""
     amount_key = _normalize_amount_key(str(raw_answer))
-    if amount_key:
-        used = used_amounts.setdefault(year, set())
+    if amount_key and worksheet != "report_metadata":
+        used = used_amounts.setdefault((year, worksheet), set())
         if amount_key in used:
             return
         used.add(amount_key)
@@ -513,7 +548,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     answers_by_year: Dict[Any, List[Dict[str, Any]]] = {
         year: [_empty_answer(m) for m in excel_data] for year in years
     }
-    used_amounts: Dict[Any, Set[str]] = {year: set() for year in years}
+    used_amounts: Dict[Tuple[Any, str], Set[str]] = {}
 
     to_extract = [m for m in excel_data if not _is_calculated_subtotal(m)]
     if not to_extract:
@@ -578,7 +613,6 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     )
 
     primary_docs = _primary_statement_docs(selected_pages)
-    primary_pages = {d.metadata["page_number"] for d in primary_docs}
 
     for metric in to_extract:
         var = metric.get("variable")
@@ -616,13 +650,16 @@ def rag_recovery(state: FinancialGraphState) -> dict:
                     if not _is_company_statement_text(d.page_content or "")
                 ]
 
-            context_docs: List[Document] = list(primary_docs)
+            sheet_primary_docs = _primary_docs_for_worksheet(primary_docs, worksheet)
+            sheet_primary_pages = {d.metadata["page_number"] for d in sheet_primary_docs}
+
+            context_docs: List[Document] = list(sheet_primary_docs)
             seen = set()
             for doc in docs:
                 if _is_company_statement_text(doc.page_content or ""):
                     continue
                 key = (doc.metadata.get("page_number"), doc.page_content)
-                if key[0] in primary_pages or key in seen:
+                if key[0] in sheet_primary_pages or key in seen:
                     continue
                 context_docs.append(doc)
                 seen.add(key)
@@ -640,6 +677,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
                         user_prompt,
                         years,
                         context,
+                        worksheet=worksheet,
                         already_extracted=already_extracted,
                     )
                 ),
@@ -679,6 +717,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
 ```
 
 ### RAG RECOVERY PROMPT
+
 ```python
 from typing import Optional
 
@@ -691,54 +730,28 @@ Use ONLY the supplied document context. Do not invent, extrapolate, or use exter
 ## Consolidated only
 - Prefer consolidated statements and consolidated notes.
 - Ignore parent / company / standalone figures when consolidated figures exist in the context.
-- If a chunk is clearly a "Company Statement" (parent only) and a consolidated line for the same item exists, use the consolidated line.
 
 ## How to use each template metric
 For every variable you receive: Variable name and Description.
 1. The Description is the source of truth. Read it fully before extracting.
 2. Extract only what the Description includes; exclude what it excludes.
 3. If Description and report wording differ, follow the Description’s meaning, not a superficial name match.
-4. If no line clearly satisfies the Description → "N/A".
+4. Allow common financial synonyms only when the Description is still satisfied. Never take a total or neighboring row when a specific component is requested.
+5. If no line clearly satisfies the Description → "N/A".
 
-## Synonyms
-Allow common financial synonyms (revenue/net sales/turnover; wages/salaries; etc.) only when the Description is still satisfied.
-Never use a synonym match to justify taking a total, subtotal, or neighboring row when the Description asks for a specific component.
-
-## One amount → one metric (critical)
+## One amount → one metric
 - Never assign the same non-zero reported amount to more than one template variable for the same year.
 - Review the already-extracted values provided in the user prompt; if a number was already assigned to another variable for that year, do not reuse it.
 
-## Multi-slot lines (Net Sales 1/2/3, Cost of Goods Sold 1/2/3, etc.)
-- Fill slot 1 from the primary matching gross line when the Description is met.
-- Fill slot 2 or 3 ONLY when the report has a separately captioned additional line that also satisfies that slot’s Description.
-- If there is only one sales or COGS-type line, leave Net Sales 2/3 and COGS 2/3 as "N/A".
-- Do not put interest income, finance income, or other P&L lines into Net Sales 2/3.
-
-## Granularity (do not take totals when a component exists)
-- Salaries / wages: prefer the pure salaries/wages line. Do not use "total wages and salaries" if that total includes share-based compensation and a separate salaries line exists in the notes.
-- Share-based / options: use the share-based compensation line only for the share-options metric; do not also post it to pension or salaries.
-- Depreciation vs amortisation: if the face shows only combined "Amortization and depreciation", use the note split (including both tangible PPE and right-of-use asset depreciation when applicable). If only combined exists, prefer N/A on the less clearly supported line rather than duplicating the combined total on both.
-- Employees: prefer year-end total headcount (or year-end FTE if headcount is unavailable), not average headcount, unless the Description asks for average.
-
 ## Core extraction rules
 1. One answer object per metric per comparative year in the context.
-2. Prefer the face of the primary consolidated statements over notes when both satisfy the Description; use notes when the Description needs a split not shown on the face.
+2. Prefer the face of the primary consolidated statements over notes when both satisfy the Description; use notes when a breakdown is not shown on the face.
 3. Always return an answer for every requested variable:
    - Found: answer, confidence, page_number, source_fields, source_heading, source_text.
    - Not found or unclear: answer = "N/A", confidence = 0.0, page_number = -1, source_fields = [], formula = null, source_heading = null, source_text = null.
-4. Never force a match.
-5. Narrative statements that no impairment, provision, or loss occurred (with no table line) must be returned as "N/A", not "0".
-
-## Reading financial tables
-- Respect year columns, units (e.g. thousands), and full row labels.
-- Prefer a complete row (label + values) over a fragment.
-- Do not rescale printed amounts.
-
-## Sign convention
-- Income statement costs, expenses, losses, depreciation, amortisation, impairments, interest paid, taxes → parentheses, e.g. "(1,234)".
-- Revenue, income, gains, interest received → positive, e.g. "1,234".
-- Never use a minus sign; use parentheses for negatives.
-- A dash on an existing financial statement line means zero → "0".
+4. Never force a match. Narrative statements that no item, impairment, or provision occurred (with no table line) must be returned as "N/A", not "0".
+5. Respect year columns, units (e.g. thousands), and full row labels. Do not rescale printed amounts.
+6. Use parentheses for negative numbers, e.g. "(1,234)". Never use a minus sign. A dash on an existing financial statement line means "0".
 
 ## Output
 Return a single JSON object matching the MultiYearExtractionResponse schema.
@@ -746,11 +759,61 @@ No text outside the JSON.
 For found values set page_number, source_heading, source_text (exact row + figures + year), and source_fields (report line name used).
 """
 
+INCOME_STATEMENT_RULES = """\
+## Worksheet rules (Income Statement)
+- Sign convention: all costs, expenses, losses, salaries, pension, share-based compensation, other labour costs, general costs, depreciation, amortisation, impairments, interest paid, and taxes MUST be in parentheses, e.g. "(1,234)", even if printed positive in a note. Revenue, income, gains, and interest received are positive.
+- Multi-slot lines (Net Sales 1/2/3, Cost of Goods Sold 1/2/3): fill slot 1 from the primary gross line; fill slot 2/3 when the face has a separately captioned additional revenue or direct-cost line (even if Description says "As above if there is more than one product line or division"). Examples: "Non-interest revenue" → Net Sales 1; "Costs of goods sold" → Cost of Goods Sold 1; a second direct-cost line such as "Costs incurred from financial institutions" → Cost of Goods Sold 2. Leave unused slots "N/A".
+- Labour & pension: extract actual recognized employee-benefit note lines (never forward-looking expected contributions, never Management/Supervisory Board remuneration, and never post share-based compensation to pension).
+- General costs & 3rd party services: extract subcontracted/third-party services and operating leases into their own rows when disclosed; do not double-count them in General Costs.
+- Depreciation vs amortisation: never use a combined "Amortization and depreciation" face line for Depreciation when Amortization is extracted separately. Use the note split (including both PPE and right-of-use asset depreciation).
+- Finance income / other financial assets: distinguish cash interest/finance income from non-cash fair-value/revaluation items in the finance-results note; do not use a net face subtotal when the note breaks out components.
+- Employees: prefer year-end total headcount unless the Description asks for average or FTE.
+"""
+
+_WORKSHEET_RULES = {
+    "Income_Statement": INCOME_STATEMENT_RULES,
+    "Fixed_and_NonCurrent_Assets": """\
+## Worksheet rules (Fixed & Non-Current Assets)
+- Extract net carrying amounts as at year-end from the Consolidated Balance Sheet (non-current assets) or corresponding notes.
+- Keep goodwill, intangibles, PPE, right-of-use assets, deferred tax assets, and long-term financial assets distinct.""",
+    "Current_Assets": """\
+## Worksheet rules (Current Assets)
+- Extract year-end carrying amounts from the Consolidated Balance Sheet (current assets) or corresponding notes.
+- Separate cash and cash equivalents, trade/other receivables, contract assets, inventories, and current tax assets.""",
+    "Net_Worth": """\
+## Worksheet rules (Net Worth / Equity)
+- Extract year-end balances from the Consolidated Balance Sheet (equity section) and Statement of Changes in Equity.
+- Keep share capital, share premium, reserves, retained earnings, treasury shares, and non-controlling interests distinct. Format negative equity items in parentheses.""",
+    "Other_Risk_Bearing_Capital": """\
+## Worksheet rules (Other Risk-Bearing Capital)
+- Extract only subordinated debt, hybrid capital, or quasi-equity instruments that explicitly match the Description; return "N/A" if none exist.""",
+    "Provisions": """\
+## Worksheet rules (Provisions)
+- Extract year-end non-current and current provisions (and deferred tax liabilities if requested by Description) from the Balance Sheet and provisions notes.""",
+    "Long_Term_Liabilities": """\
+## Worksheet rules (Long-Term Liabilities)
+- Extract year-end non-current liabilities (borrowings, lease liabilities, bonds, other non-current payables) from the Balance Sheet and maturity notes.""",
+    "Current_Liabilities": """\
+## Worksheet rules (Current Liabilities)
+- Extract year-end current liabilities (short-term debt, current lease liabilities, trade/merchant payables, current tax liabilities, accrued expenses) from the Balance Sheet and notes.""",
+    "Off_Balance_Sheet_Liabilities": """\
+## Worksheet rules (Off-Balance Sheet Liabilities)
+- Extract commitments, guarantees, contingencies, and off-balance-sheet lease/purchase obligations from the Commitments and Contingencies notes.""",
+    "report_metadata": """\
+## Worksheet rules (Report Metadata)
+- Extract entity name, reporting currency, units/scale, accounting standard, audit opinion, and fiscal year-end date from the cover, auditor report, or Basis of Preparation note.""",
+}
+
+
+def get_worksheet_rules(worksheet: str) -> str:
+    return _WORKSHEET_RULES.get(worksheet or "", "")
+
 
 def build_rag_recovery_user_prompt(
     user_prompt: str,
     years: list,
     context: str,
+    worksheet: str = "",
     already_extracted: Optional[str] = None,
 ) -> str:
     valid_years = [y for y in (years or []) if y is not None]
@@ -759,12 +822,15 @@ def build_rag_recovery_user_prompt(
         if valid_years
         else "Extract the most recent period available."
     )
+    rules_block = get_worksheet_rules(worksheet)
+    rules_section = f"{rules_block}\n\n" if rules_block else ""
     used_block = (
         f"Already extracted in this worksheet (do not reuse these amounts):\n{already_extracted}\n\n"
         if already_extracted
         else ""
     )
     return (
+        f"{rules_section}"
         f"Extract the following variable:\n{user_prompt}\n\n"
         f"{year_instruction}\n\n"
         f"{used_block}"
@@ -772,3 +838,4 @@ def build_rag_recovery_user_prompt(
         f"Document context:\n{context}"
     )
 ```
+
