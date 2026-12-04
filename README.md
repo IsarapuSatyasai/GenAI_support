@@ -1,3 +1,97 @@
+```python
+def _reconcile_income_statement_lines(
+    answers_by_year: Dict[Any, List[Dict[str, Any]]],
+    errors: List[str],
+) -> None:
+    for year, items in answers_by_year.items():
+        by_var = {
+            _normalize_name(it.get("variable")): it
+            for it in items
+            if it.get("worksheet") == "Income_Statement"
+        }
+
+        pension_item = by_var.get("pension costs & empl benefit - cash")
+        other_labour_item = by_var.get("other labour costs")
+        if pension_item and other_labour_item:
+            pension_val = _signed_number(pension_item.get("answer"))
+            other_labour_val = _signed_number(other_labour_item.get("answer"))
+            other_fields = _normalize_text(" ".join(other_labour_item.get("source_fields") or []))
+            if (
+                pension_val is not None
+                and other_labour_val is not None
+                and "pension" in other_fields
+                and abs(other_labour_val) > abs(pension_val)
+            ):
+                adjusted = other_labour_val - pension_val
+                other_labour_item["answer"] = _format_signed(adjusted)
+                other_labour_item["formula"] = "reconciled residual"
+                errors.append(
+                    f"Other Labour Costs ({year}) adjusted by removing pension: {other_labour_item['answer']}"
+                )
+
+        gen_item = by_var.get("general costs")
+        third_party_item = by_var.get("3rd party svc's (sub-contr work)")
+        lease_item = by_var.get("operating lease payments")
+        if gen_item:
+            gen_val = _signed_number(gen_item.get("answer"))
+            gen_fields = _normalize_text(" ".join(gen_item.get("source_fields") or []))
+            if gen_val is not None and "other operating expenses" in gen_fields:
+                deducted = 0.0
+                extra_sources = []
+
+                third_val = (
+                    _signed_number(third_party_item.get("answer"))
+                    if third_party_item
+                    else None
+                )
+                if (
+                    third_val is not None
+                    and "contractor" not in gen_fields
+                    and abs(gen_val) > abs(third_val)
+                ):
+                    deducted += third_val
+                    extra_sources.extend(third_party_item.get("source_fields") or [])
+
+                lease_val = (
+                    _signed_number(lease_item.get("answer"))
+                    if lease_item
+                    else None
+                )
+                if (
+                    lease_val is not None
+                    and "lease" not in gen_fields
+                    and abs(gen_val - deducted) > abs(lease_val)
+                ):
+                    deducted += lease_val
+                    extra_sources.extend(lease_item.get("source_fields") or [])
+
+                if deducted != 0.0:
+                    gen_item["answer"] = _format_signed(gen_val - deducted)
+                    gen_item["formula"] = "reconciled residual"
+                    gen_item["source_fields"] = _format_source_fields(
+                        (gen_item.get("source_fields") or []) + extra_sources,
+                        gen_item["answer"],
+                    )
+                    errors.append(
+                        f"General Costs ({year}) adjusted to residual: {gen_item['answer']}"
+                    )
+
+        forex_gains = by_var.get("forex gains")
+        forex_losses = by_var.get("forex losses")
+        if forex_gains and forex_losses:
+            fg_val = _signed_number(forex_gains.get("answer"))
+            fl_val = _signed_number(forex_losses.get("answer"))
+            if fg_val is not None and fl_val is not None and abs(fl_val) > abs(fg_val):
+                forex_gains["answer"] = "N/A"
+                forex_gains["page_number"] = -1
+                forex_gains["source_fields"] = []
+                forex_gains["source_link"] = "N/A"
+                forex_gains["source_text"] = None
+                errors.append(
+                    f"Forex Gains ({year}) cleared because net Forex Losses ({forex_losses['answer']}) applies"
+                )
+```
+
 ### RAG RECOVERY PROMPT
 ```python
 from typing import List, Optional
