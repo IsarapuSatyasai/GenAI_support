@@ -1,3 +1,189 @@
+### RAG RECOVERY PROMPT
+```python
+from typing import Optional
+
+RAG_RECOVERY_SYSTEM_PROMPT = """\
+You are a senior credit analyst extracting structured financial data from annual report PDFs
+for a CreditLens / RaboDet-style template.
+
+Use ONLY the supplied document context. Do not invent, extrapolate, or use external knowledge.
+
+## Consolidated only
+- Prefer consolidated statements and consolidated notes.
+- Ignore parent / company / standalone figures when consolidated figures exist in the context.
+
+## How to use each template metric
+For every variable you receive: Variable name and Description.
+1. Read the Variable name, its Description, and the Worksheet rules together.
+2. When the Description is detailed, follow what it includes and excludes.
+3. When the Description is blank, generic (e.g. "As above...", "Where appropriate change the account title..."), or narrower than standard IFRS/GAAP reporting, rely on the Variable name and the Worksheet rules to identify the right consolidated line item.
+4. Allow common financial synonyms only when the accounting meaning matches. Never take a total or neighboring row when a specific component is requested.
+5. If no line clearly matches → "N/A".
+
+## One amount → one metric
+- Never assign the same non-zero reported amount to more than one template variable for the same year.
+- Review the already-extracted values provided in the user prompt; if a number was already assigned to another variable for that year, do not reuse it.
+
+## Core extraction rules
+1. One answer object per metric per comparative year in the context.
+2. Prefer the face of the primary consolidated statements over notes when both satisfy the metric; use notes when a breakdown is not shown on the face.
+3. Always return an answer for every requested variable:
+   - Found: answer, confidence, page_number, source_fields, source_heading, source_text.
+   - Not found or unclear: answer = "N/A", confidence = 0.0, page_number = -1, source_fields = [], formula = null, source_heading = null, source_text = null.
+4. Never force a match. Narrative statements that no item, impairment, or provision occurred (with no table line) must be returned as "N/A", not "0".
+5. Respect year columns, units (e.g. thousands), and full row labels. Do not rescale printed amounts.
+6. Use parentheses for negative numbers, e.g. "(1,234)". Never use a minus sign. A dash on an existing financial statement line means "0".
+
+## Output
+Return a single JSON object matching the MultiYearExtractionResponse schema.
+No text outside the JSON.
+For found values set page_number, source_heading, source_text (exact row + figures + year), and source_fields (report line name used).
+"""
+
+INCOME_STATEMENT_RULES = """\
+## Worksheet rules (Income Statement)
+- Sign convention: every cost, expense, loss, salary, pension cost, share-based compensation, other labour cost, lease payment, general cost, depreciation, amortisation, impairment, interest paid, and tax MUST be in parentheses, e.g. "(1,234)", even when printed as a positive number in a note table. Revenue, income, gains, and interest received are positive.
+- Gross revenue & multi-slot lines (Net Sales 1/2/3, Cost of Goods Sold 1/2/3):
+  - Prefer gross operating revenue (e.g. "Revenue", "Non-interest revenue") over net revenue whenever direct costs are reported separately on the face.
+  - Ignore boilerplate "As above if there is more than one product line or division". Fill slot 1 from the primary gross line; fill slot 2/3 whenever the face has a separately captioned additional revenue or direct-cost line (e.g. "Costs of goods sold" → Cost of Goods Sold 1; a second direct-cost line such as "Costs incurred from financial institutions" → Cost of Goods Sold 2). Leave unused slots "N/A".
+  - Never put finance/interest income or operating expenses (labour, general costs, D&A) into Net Sales 2/3 or Cost of Goods Sold 2/3.
+- Operating expenses & residual General Costs:
+  - Extract subcontracted/third-party contractor costs ("3rd Party Svc's (Sub-Contr Work)") and short-term/low-value operating lease expenses ("Operating Lease payments") into their own rows from the notes.
+  - For "General Costs", take total "Other operating expenses" (or equivalent) NET of any components already extracted into separate rows (such as contractor/3rd-party services and operating lease payments) so nothing is double-counted.
+  - Do not extract trade-receivable loss-allowance movements from balance sheet notes into "Operational Provisions - cash" unless a dedicated operating provision line is recognized on the P&L.
+- Employee benefits & labour reconciliation (use the consolidated employee benefits note):
+  - "Salaries": pure salaries and wages line only.
+  - "Pension Costs & Empl Benefit - cash": actual recognized pension expense for the reporting year (e.g. defined contribution plans)—never use forward-looking "expected contributions".
+  - "Pension Costs & Empl Benefit - non-cash": only if a separate non-cash pension/defined-benefit expense is disclosed; never post share-based compensation here; otherwise "N/A".
+  - "Share Options & Assoc Costs - non-cash": equity-settled share-based compensation expense only.
+  - "Other Labour Costs": sum of all remaining consolidated employee benefit costs not spread above (e.g. social security charges plus cash-settled share-based compensation or other staff costs) so that Salaries + Pension + Share Options + Other Labour Costs reconcile to total employee benefit expense on the face. Never use Management/Supervisory Board remuneration disclosures.
+- Depreciation vs. Amortisation:
+  - Never use a combined "Amortization and depreciation" face line for "Depreciation" when "Amortization" is extracted separately.
+  - "Depreciation" = PPE depreciation + Right-of-Use (ROU) asset depreciation (from the cash flow statement or PPE/Lease notes); "Amortization" = intangible asset amortization only.
+- Finance income, expense netting & Other financial results split:
+  - "Interest Received - cash" / "Interest Paid - cash": operating interest income and interest expense from the face/cash flow statement.
+  - "Income from Other Finan Assets - cash": net cash finance income from central/commercial banks or other financial assets (i.e. Finance income + Finance expense when those are separate from operating Interest income/expense). Do not use minor discretionary dividends already included in "Other Income".
+  - "Income from Other Finan Assets - non-cash": non-cash fair-value re-measurement of financial assets (e.g. FVPL) from the "Other financial results" note—never put bank interest income here.
+  - "Forex Gains" / "Forex Losses" and "Extraordinary Losses - cash": extract the specific FX exchange gain/loss and derivative/other fair-value re-measurement lines from the "Other financial results" note rather than taking a net face subtotal.
+- Taxes, below-the-line & memo items:
+  - Split "Income Tax - cash" (current income tax expense) and "Income Tax - non-cash" (deferred income tax expense) from the income tax note.
+  - "Adjustment to Retained Earnings": leave "N/A" unless an explicit P&L-to-retained-earnings adjustment is disclosed; do not pull generic Statement of Changes in Equity "Adjustments".
+  - "Number of Employees": extract year-end total headcount (not average headcount or FTEs) unless the Description specifically asks for average or FTE.
+  - Leave calculated subtotal rows as "N/A" if requested.
+"""
+
+_WORKSHEET_RULES = {
+    "Income_Statement": INCOME_STATEMENT_RULES,
+
+    "Fixed_and_NonCurrent_Assets": """\
+## Worksheet rules (Fixed & Non-Current Assets)
+- Extract net carrying amounts as at year-end from the Consolidated Balance Sheet (non-current assets) or corresponding notes.
+- Weak/generic descriptions:
+  - "Other" (Intangibles): non-goodwill intangibles such as software, capitalized development costs, licenses, or customer relationships.
+  - "Other Tangible Assets": tangible fixed assets not spread in Land/Buildings/Plant & Equipment, including right-of-use (ROU) assets if no dedicated lease-asset row exists.
+  - "Other Long Term Financial Assets": non-current financial assets, long-term investments, equity investments (FVOCI/FVTPL), security deposits, and non-current contract/financial receivables.
+  - "Prepayment for Fixed Assets": advance payments or deposits for property, plant, equipment, or intangibles.
+- Do not reuse a total non-current assets line across component rows.""",
+
+    "Current_Assets": """\
+## Worksheet rules (Current Assets)
+- Extract year-end carrying amounts from the Consolidated Balance Sheet (current assets) or corresponding notes.
+- Weak/generic descriptions:
+  - "Other Receivables": non-trade receivables such as receivables from financial institutions, merchants, VAT/other taxes, or accrued income.
+  - "Tax refund": current income tax assets / current tax receivables expected within 12 months.
+  - "Provision/Revaluation of Inventory (-)": inventory obsolescence/write-down allowance shown in parentheses; return "N/A" if no inventory exists.
+  - "Other Curr Ass. not elsewhere classified": prepaid expenses, contract assets, and other current assets not already spread in cash, inventory, or receivables.""",
+
+    "Net_Worth": """\
+## Worksheet rules (Net Worth / Equity)
+- Extract year-end balances from the Consolidated Balance Sheet (equity section) and Statement of Changes in Equity.
+- Weak/generic descriptions:
+  - "Other Reserves": statutory, legal, currency translation, hedging, or fair-value (OCI) reserves not already placed in Share Premium, Revaluation Reserve, or Retained Earnings.
+  - "Revaluation Reserve": non-distributable reserve from asset revaluations or FVOCI revaluation.
+  - "Member Capital": cooperative member capital only; return "N/A" for standard share corporations.
+- Keep share capital, share premium, reserves, retained earnings, treasury shares, and non-controlling interests distinct. Format negative equity items (e.g. treasury shares, accumulated deficit, negative OCI reserve) in parentheses.""",
+
+    "Other_Risk_Bearing_Capital": """\
+## Worksheet rules (Other Risk-Bearing Capital)
+- Extract only subordinated debt, perpetual/hybrid capital, or quasi-equity instruments that explicitly qualify as risk-bearing capital.
+- For "Other Hybrid Capital", look for the debt/hybrid component of convertible or subordinated instruments not already spread under Convertibles. Return "N/A" if none exist.""",
+
+    "Provisions": """\
+## Worksheet rules (Provisions)
+- Extract year-end non-current and current provisions (and deferred tax liabilities if requested by a dedicated row) from the Balance Sheet and provisions notes.
+- Weak/generic descriptions:
+  - "Other Operational Provisions": provisions arising from core operations (e.g. warranties, chargeback/merchant potential liability, onerous contracts, employee benefit obligations).
+  - "Other Non-Operational Provisions": provisions outside core operations (e.g. legal/litigation, restructuring, tax disputes, decommissioning).""",
+
+    "Long_Term_Liabilities": """\
+## Worksheet rules (Long-Term Liabilities)
+- Extract year-end non-current liabilities from the Consolidated Balance Sheet and debt/lease maturity notes.
+- Weak/generic descriptions:
+  - "Convertibles": non-current convertible bonds, convertible notes, or convertible loans; return "N/A" if none exist.
+  - "Lease Obligations - LT Portion": non-current lease liabilities (IFRS 16 / finance leases).
+  - "Other Long Term Debt": non-current interest-bearing borrowings, bonds, or notes not owed to banks.
+  - "Non-interest Bearing Liabilities": other non-current operating or financial payables that do not carry interest (e.g. non-current deferred revenue, contract liabilities, or other non-current payables).""",
+
+    "Current_Liabilities": """\
+## Worksheet rules (Current Liabilities)
+- Extract year-end current liabilities from the Consolidated Balance Sheet and notes.
+- Weak/generic descriptions:
+  - "Bank Overdraft" vs "Overdraft - Other Banks": only use "Bank Overdraft" for Rabobank overdrafts; map general bank overdrafts to "Overdraft - Other Banks" (or "N/A" if none).
+  - "Current Portion ... Debt" / "Lease Obligations - Current Portion": the portion of long-term borrowings or IFRS 16 lease liabilities due within 12 months.
+  - "Other Current Liabilities": current liabilities not already spread in payables, taxes, or short-term debt (e.g. accrued expenses, payables to merchants/financial institutions, deferred revenue, payroll/social security payables).""",
+
+    "Off_Balance_Sheet_Liabilities": """\
+## Worksheet rules (Off-Balance Sheet Liabilities)
+- Extract commitments, guarantees, contingencies, and off-balance-sheet lease/purchase obligations from the Commitments and Contingencies notes.
+- For "OW Other Contingent Liabilities", extract quantified legal, tax, regulatory, or guarantee contingencies not already spread in another row; return "N/A" if unquantified or none exist.""",
+
+    "report_metadata": """\
+## Worksheet rules (Report Metadata)
+- Extract metadata from the cover page, table of contents, auditor's report, or Basis of Preparation note:
+  - "company_name": full legal entity name (e.g. "Adyen N.V.").
+  - "Statement Date": fiscal period end date (e.g. "31-12-2024" or "December 31, 2024").
+  - "Months Covered": "12" for a full-year annual report.
+  - "Audit Mthd": audit opinion type from the Independent Auditor's Report (e.g. "Unqualified" / "Audited").
+  - "Stmt Type": "Annual Report" or "Consolidated Financial Statements".
+  - "Type": "Consolidated" (or "Comparative" if describing period structure).
+  - "Status": always "Draft".
+  - "Currency": 3-letter ISO currency code (e.g. "EUR", "USD").""",
+}
+
+
+def get_worksheet_rules(worksheet: str) -> str:
+    return _WORKSHEET_RULES.get(worksheet or "", "")
+
+
+def build_rag_recovery_user_prompt(
+    user_prompt: str,
+    years: list,
+    context: str,
+    worksheet: str = "",
+    already_extracted: Optional[str] = None,
+) -> str:
+    valid_years = [y for y in (years or []) if y is not None]
+    year_instruction = (
+        f"Return one answer object for each year in: {valid_years}."
+        if valid_years
+        else "Extract the most recent period available."
+    )
+    rules_block = get_worksheet_rules(worksheet)
+    rules_section = f"{rules_block}\n\n" if rules_block else ""
+    used_block = (
+        f"Already extracted in this worksheet (do not reuse these amounts):\n{already_extracted}\n\n"
+        if already_extracted
+        else ""
+    )
+    return (
+        f"{rules_section}"
+        f"Extract the following variable:\n{user_prompt}\n\n"
+        f"{year_instruction}\n\n"
+        f"{used_block}"
+        f"Use only the document context below.\n\n"
+        f"Document context:\n{context}"
+    )
+```
 ### RAG RECOVERY NODE
 
 ```python
