@@ -156,6 +156,7 @@ def build_rag_recovery_user_prompt(
 ```python
 from typing import Any, Dict, List, Optional, Tuple, Set
 import logging
+import math
 import os
 import re
 import unicodedata
@@ -297,6 +298,23 @@ _INCOME_STATEMENT_EXPENSE_VARS = {
 }
 
 
+def _safe_int(value: Any, default: int = 0) -> int:
+    if value is None:
+        return default
+    try:
+        f = float(value)
+        if math.isnan(f) or math.isinf(f):
+            return default
+        return int(f)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_hyperlink(page_number: Any, source_link: str) -> str:
+    pg = _safe_int(page_number, -1)
+    return build_hyperlink(pg, source_link)
+
+
 def _normalize_name(value: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", str(value or "")).split()).casefold()
 
@@ -373,7 +391,8 @@ def _primary_statement_docs(pages: List[Dict[str, Any]]) -> List[Document]:
         if _is_company_statement_text(text):
             continue
         lines = [line.strip() for line in text.splitlines() if line.strip()]
-        page_no = page.get("page_number") or page.get("page") or -1
+        raw_pg = page.get("page_number") if page.get("page_number") is not None else page.get("page")
+        page_no = _safe_int(raw_pg, -1)
         if (
             len(lines) < 2
             or not title.match(lines[0])
@@ -462,7 +481,8 @@ def _build_inmemory_index(
             continue
         if _is_company_statement_text(text):
             continue
-        page_no = page.get("page_number") or page.get("page") or -1
+        raw_pg = page.get("page_number") if page.get("page_number") is not None else page.get("page")
+        page_no = _safe_int(raw_pg, -1)
         categories = page.get("categories") or []
         meta = {
             "page_number": page_no,
@@ -623,7 +643,7 @@ def rerank_financial_chunks(
             + w_label * _label_match_score(text, labels)
             + w_section * _section_boost(doc, worksheet)
         )
-        page_no = int((doc.metadata or {}).get("page_number") or 0)
+        page_no = _safe_int((doc.metadata or {}).get("page_number"), 0)
         scored.append((final, page_no, doc))
 
     scored.sort(key=lambda x: (-round(x[0], 4), x[1], x[2].page_content or ""))
@@ -685,10 +705,12 @@ def _apply_match(
 
     try:
         confidence = float(getattr(match, "confidence", 0) or 0)
+        if math.isnan(confidence) or math.isinf(confidence):
+            confidence = 0.0
     except (TypeError, ValueError):
         confidence = 0.0
 
-    page_number = getattr(match, "page_number", -1) or -1
+    page_number = _safe_int(getattr(match, "page_number", -1), -1)
 
     for item in answers_by_year[year]:
         if (
@@ -706,11 +728,11 @@ def _apply_match(
             item["source_text"] = getattr(match, "source_text", None) or ""
             item["page_number"] = page_number
             item["formula"] = metric.get("formula")
-            item["source_link"] = build_hyperlink(page_number, source_link)
+            item["source_link"] = _safe_hyperlink(page_number, source_link)
             item["rag_extracted"] = "Yes"
             item["retrieved_chunks"] = [
                 {
-                    "page_number": d.metadata.get("page_number", -1),
+                    "page_number": _safe_int(d.metadata.get("page_number"), -1),
                     "content": d.page_content,
                 }
                 for d in retrieved_docs
@@ -860,7 +882,7 @@ def _compute_income_statement_subtotals(
 ) -> None:
     rows = sorted(
         (m for m in excel_data if m.get("worksheet") == "Income_Statement"),
-        key=lambda m: m.get("row_id") or 0,
+        key=lambda m: _safe_int(m.get("row_id"), 0),
     )
     if not rows:
         return
@@ -1020,7 +1042,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     selected_pages = sorted(
         state.get("selected_pages", []) or [],
         key=lambda p: (
-            int(p.get("page_number") or p.get("page") or 0),
+            _safe_int(p.get("page_number") if p.get("page_number") is not None else p.get("page"), 0),
             p.get("text") or p.get("content") or p.get("page_content") or "",
         ),
     )
@@ -1050,7 +1072,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         (m for m in excel_data if not _is_calculated_subtotal(m)),
         key=lambda m: (
             str(m.get("worksheet") or ""),
-            int(m.get("row_id") or 0),
+            _safe_int(m.get("row_id"), 0),
             str(m.get("variable") or ""),
         ),
     )
@@ -1068,12 +1090,12 @@ def rag_recovery(state: FinancialGraphState) -> dict:
 
     settings = get_settings()
     source_link = settings.sharepoint_link + state.get("pdf_file_name", "").replace(" ", "%20")
-    chunk_size = settings.rag_chunk_size
-    chunk_overlap = settings.rag_chunk_overlap
-    top_k = settings.rag_similarity_top_k
-    page_char_limit = getattr(settings, "rag_page_char_limit", 4000)
-    rerank_top_n = max(int(settings.rag_rerank_top_n), 8)
-    retrieve_mult = max(int(getattr(settings, "rag_retrieve_multiplier", 1)), 1)
+    chunk_size = _safe_int(settings.rag_chunk_size, 2000)
+    chunk_overlap = _safe_int(settings.rag_chunk_overlap, 200)
+    top_k = _safe_int(settings.rag_similarity_top_k, 10)
+    page_char_limit = _safe_int(getattr(settings, "rag_page_char_limit", 4000), 4000)
+    rerank_top_n = max(_safe_int(settings.rag_rerank_top_n, 8), 8)
+    retrieve_mult = max(_safe_int(getattr(settings, "rag_retrieve_multiplier", 1), 1), 1)
     retrieve_k = max(top_k * retrieve_mult, 20)
 
     try:
