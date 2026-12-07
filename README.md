@@ -9,7 +9,7 @@ from typing import List, Optional
 RAG_RECOVERY_SYSTEM_PROMPT = """You are a senior financial spreading analyst mapping audited financial statements into CreditLens templates.
 
 ## Core Extraction Rules
-1. **Consolidated Figures Only:** Extract strictly from the Consolidated Financial Statements and their accompanying Notes. Never use standalone parent/company-only financial statements when consolidated statements exist.
+1. **Consolidated Figures Only:** Extract strictly from the Consolidated Financial Statements and their accompanying Notes. Never use standalone parent/company-only financial statements or company-level footnotes when consolidated statements exist.
 2. **Exact Units & Period Alignment:** Preserve the exact scale/units printed in the statement (e.g., thousands or millions). Match each figure strictly to the requested fiscal year column—never shift prior-year figures into the current-year column or vice versa.
 3. **Sign Conventions:**
    - Revenue, gains, interest received, financial income, asset balances, equity balances, liability balances (unless contra-accounts), and headcount are positive (no parentheses).
@@ -37,7 +37,7 @@ Apply these generalized CreditLens mapping rules when extracting `Income_Stateme
 7. **Share Options & Assoc Costs - non-cash:** Extract `Equity-settled share-based compensation` (or equivalent non-cash share-based payment expense) as a negative expense in parentheses, even when sourced from the Cash Flow Statement where non-cash add-backs appear positive.
 8. **Other Labour Costs:** Combine remaining employee benefit expenses not already captured in `Salaries`, `Pension Costs`, or `Share Options`—specifically `Social security costs` plus `Cash-settled share-based compensation` (or other statutory/payroll staff costs) from the employee benefits footnote—as a negative expense. Do NOT use a combined `Social securities and pension costs` line when pension costs are broken out separately.
 9. **Operating Lease payments:** Extract `Short-term and low-value lease expenses` (or operating lease rental expenses expensed in operating expenses) from the Leases footnote as a negative expense.
-10. **General Costs:** Compute as the residual `Total other operating expenses` after deducting any line items already extracted separately into `3rd Party Svc's (Sub-Contr Work)` (`Contractor costs`) and `Operating Lease payments` (`Short-term and low-value lease expenses`), so operating costs are never double-counted.
+10. **General Costs:** Compute as the residual `Total other operating expenses` after deducting any line items already extracted separately into `3rd Party Svc's (Sub-Contr Work)` (`Contractor costs`) and `Operating Lease payments` (`Short-term and low-value lease expenses`), so operating costs are never double-counted. List `Total other operating expenses` along with each deducted component in `source_fields`.
 11. **Operational Provisions - cash & non-cash:** Leave as `"N/A"` unless the Income Statement or Notes report a standalone operating provision charge outside `Other operating expenses`. Do NOT extract IFRS 9 trade receivable expected credit loss (ECL) allowance movements from the Receivables footnote, as they are already embedded in `Other operating expenses`.
 12. **Depreciation & Amortization:**
     - `Depreciation`: Sum `Depreciation of property, plant and equipment` and `Depreciation of right-of-use assets` as a negative expense.
@@ -48,8 +48,8 @@ Apply these generalized CreditLens mapping rules when extracting `Income_Stateme
 14. **Income from Other Finan Assets - cash:** Extract directly from the Income Statement face by netting total `Finance income` against total `Finance expense` (i.e., `Finance income` + negative `Finance expense`). Do NOT deduct `Interest Received - cash` (`Interest income received` from the Cash Flow Statement) from `Finance income`.
 15. **Income from Other Finan Assets- non-cash:** Extract non-cash fair value re-measurement gains or losses on financial instruments at fair value through profit or loss (`FVPL`) from the Finance / Other Financial Results footnote. Do NOT extract a net `Other financial results` line if it mixes FVPL with foreign exchange or derivative losses mapped below.
 16. **Income Tax - cash & Income Tax - non-cash:**
-    - `Income Tax - cash`: Extract `Current income tax expense` from the Income Tax footnote as a negative figure.
-    - `Income Tax - non-cash`: Extract `Deferred income tax expense` from the Income Tax footnote as a negative figure.
+    - `Income Tax - cash`: Extract `Current income tax expense` from the Consolidated Income Tax footnote as a negative figure.
+    - `Income Tax - non-cash`: Extract `Deferred income tax expense` from the Consolidated Income Tax footnote as a negative figure.
 17. **Forex Gains vs. Forex Losses:** Check the Finance / Other Financial Results footnote for `Net foreign exchange gains/(losses)`. If the net figure for the year is a gain, record it in `Forex Gains` (positive) and leave `Forex Losses` as `"N/A"`. If the net figure is a loss, record it in `Forex Losses` (negative in parentheses) and leave `Forex Gains` as `"N/A"`. Never extract isolated narrative sub-items when a net FX line is reported.
 18. **Extraordinary Losses - cash / non-cash:** Extract non-operating one-off derivative or fair value liability re-measurement losses (e.g., `Fair value re-measurement of derivative liabilities`) from the financial results footnote as a negative figure.
 19. **Number of Employees:** Extract year-end closing headcount (`Total number of employees (in headcount)` or `Number of employees at year-end`). Never extract `Average number of employees` or `FTE` when closing year-end headcount is present in the report.
@@ -151,8 +151,8 @@ def build_rag_recovery_user_prompt(
         f"Retrieved financial report context:\n{context}"
     )
 ```
-### RAG RECOVERY NODE
 
+### RAG RECOVERY NODE
 ```python
 from typing import Any, Dict, List, Optional, Tuple, Set
 import logging
@@ -215,6 +215,12 @@ _COMPANY_STATEMENT_RE = re.compile(
     r"\bcompany\s+financial\s+statements?\b|"
     r"\bnotes\s+to\s+the\s+company\s+financial\b|"
     r"\bparent\s+company\s+(?:balance\s+sheet|income\s+statement)\b",
+    re.IGNORECASE,
+)
+_COMPANY_SECTION_START_RE = re.compile(
+    r"\bcompany\s+financial\s+statements?\b|"
+    r"\bcompany\s+statement\s+of\s+(?:financial\s+position|comprehensive\s+income|income)\b|"
+    r"\bparent\s+company\s+financial\s+statements?\b",
     re.IGNORECASE,
 )
 _CONSOLIDATED_HINT_RE = re.compile(
@@ -370,12 +376,42 @@ def _format_source_fields(raw_fields: Any, answer: str) -> List[str]:
 
 
 def _is_company_statement_text(text: str) -> bool:
-    head = (text or "")[:1200]
+    head = (text or "")[:1500]
     if _COMPANY_STATEMENT_RE.search(head):
         if _CONSOLIDATED_HINT_RE.search(head):
             return False
         return True
     return False
+
+
+def _filter_consolidated_pages(pages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Exclude standalone parent/company financial statement pages (and all subsequent
+    company-note pages) once consolidated financial statements are present."""
+    has_consolidated = any(
+        _CONSOLIDATED_HINT_RE.search(
+            (p.get("text") or p.get("content") or p.get("page_content") or "")[:1500]
+        )
+        for p in pages
+    )
+    if not has_consolidated:
+        return [
+            p for p in pages
+            if not _is_company_statement_text(
+                p.get("text") or p.get("content") or p.get("page_content") or ""
+            )
+        ]
+
+    filtered = []
+    in_company_section = False
+    for p in pages:
+        text = p.get("text") or p.get("content") or p.get("page_content") or ""
+        head = text[:1500]
+        if _COMPANY_SECTION_START_RE.search(head) and not _CONSOLIDATED_HINT_RE.search(head):
+            in_company_section = True
+        if in_company_section or _is_company_statement_text(text):
+            continue
+        filtered.append(p)
+    return filtered
 
 
 def _primary_statement_docs(pages: List[Dict[str, Any]]) -> List[Document]:
@@ -793,47 +829,53 @@ def _reconcile_income_statement_lines(
         lease_item = by_var.get("operating lease payments")
         if gen_item:
             gen_val = _signed_number(gen_item.get("answer"))
-            gen_fields = _normalize_text(" ".join(gen_item.get("source_fields") or []))
+            raw_gen_fields = gen_item.get("source_fields") or []
+            gen_fields = _normalize_text(" ".join(raw_gen_fields))
             if gen_val is not None and "other operating expenses" in gen_fields:
-                deducted = 0.0
-                extra_sources = []
+                gross_other_opex = None
+                for sf in raw_gen_fields:
+                    if "other operating expenses" in _normalize_text(sf):
+                        m_num = re.search(r"(\d[\d,.]*)", sf)
+                        if m_num:
+                            gross_other_opex = float(m_num.group(1).replace(",", ""))
+                            break
 
                 third_val = (
                     _signed_number(third_party_item.get("answer"))
                     if third_party_item
                     else None
                 )
-                if (
-                    third_val is not None
-                    and "contractor" not in gen_fields
-                    and abs(gen_val) > abs(third_val)
-                ):
-                    deducted += third_val
-                    extra_sources.extend(third_party_item.get("source_fields") or [])
-
                 lease_val = (
                     _signed_number(lease_item.get("answer"))
                     if lease_item
                     else None
                 )
-                if (
-                    lease_val is not None
-                    and "lease" not in gen_fields
-                    and abs(gen_val - deducted) > abs(lease_val)
-                ):
-                    deducted += lease_val
-                    extra_sources.extend(lease_item.get("source_fields") or [])
 
-                if deducted != 0.0:
-                    gen_item["answer"] = _format_signed(gen_val - deducted)
-                    gen_item["formula"] = "reconciled residual"
-                    gen_item["source_fields"] = _format_source_fields(
-                        (gen_item.get("source_fields") or []) + extra_sources,
-                        gen_item["answer"],
-                    )
-                    errors.append(
-                        f"General Costs ({year}) adjusted to residual: {gen_item['answer']}"
-                    )
+                # Guard against double-deduction when the LLM already subtracted contractor/lease costs
+                already_reduced = (
+                    gross_other_opex is not None
+                    and abs(abs(gen_val) - gross_other_opex) > 5.0
+                )
+                if not already_reduced:
+                    deducted = 0.0
+                    extra_sources = []
+                    if third_val is not None and abs(gen_val) > abs(third_val):
+                        deducted += third_val
+                        extra_sources.extend(third_party_item.get("source_fields") or [])
+                    if lease_val is not None and abs(gen_val - deducted) > abs(lease_val):
+                        deducted += lease_val
+                        extra_sources.extend(lease_item.get("source_fields") or [])
+
+                    if deducted != 0.0:
+                        gen_item["answer"] = _format_signed(gen_val - deducted)
+                        gen_item["formula"] = "reconciled residual"
+                        gen_item["source_fields"] = _format_source_fields(
+                            list(raw_gen_fields) + extra_sources,
+                            gen_item["answer"],
+                        )
+                        errors.append(
+                            f"General Costs ({year}) adjusted to residual: {gen_item['answer']}"
+                        )
 
         forex_gains = by_var.get("forex gains")
         forex_losses = by_var.get("forex losses")
@@ -1046,6 +1088,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
             p.get("text") or p.get("content") or p.get("page_content") or "",
         ),
     )
+    selected_pages = _filter_consolidated_pages(selected_pages)
     errors = list(state.get("errors", []) or [])
 
     if TEST_SHEET:
