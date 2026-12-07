@@ -1,4 +1,4 @@
-### RAG RECOVERY PROMPT
+### RAG PROMPT
 ```python
 """RAG recovery prompts — template-driven (Variable, Description, Formula, Priority),
 consolidated-first, synonym-aware, strict sign convention."""
@@ -42,14 +42,15 @@ Apply these generalized CreditLens mapping rules when extracting `Income_Stateme
 12. **Depreciation & Amortization:**
     - `Depreciation`: Sum `Depreciation of property, plant and equipment` and `Depreciation of right-of-use assets` as a negative expense.
     - `Amortization`: Extract `Amortization of intangible assets` as a negative expense.
-13. **Interest Received - cash & Interest Paid - cash:**
+13. **Interest Received & Interest Paid (cash vs. non-cash):**
     - `Interest Received - cash`: Extract `Interest income received` (from the Cash Flow Statement or Finance Income note) as a positive figure.
     - `Interest Paid - cash`: Extract `Interest expense paid` (including lease interest paid, if combined) as a negative figure.
+    - `Interest Received - non-cash` & `Interest Paid - non-cash`: Leave as `"N/A"` when total `Finance income` and `Finance expense` from the Income Statement face are already netted into `Income from Other Finan Assets - cash`. Do NOT extract lease interest expense from the Leases footnote into `Interest Paid - non-cash` when `Finance expense` is already netted below.
 14. **Income from Other Finan Assets - cash:** Extract directly from the Income Statement face by netting total `Finance income` against total `Finance expense` (i.e., `Finance income` + negative `Finance expense`). Do NOT deduct `Interest Received - cash` (`Interest income received` from the Cash Flow Statement) from `Finance income`.
 15. **Income from Other Finan Assets- non-cash:** Extract non-cash fair value re-measurement gains or losses on financial instruments at fair value through profit or loss (`FVPL`) from the Finance / Other Financial Results footnote. Do NOT extract a net `Other financial results` line if it mixes FVPL with foreign exchange or derivative losses mapped below.
 16. **Income Tax - cash & Income Tax - non-cash:**
-    - `Income Tax - cash`: Extract `Current income tax expense` from the Consolidated Income Tax footnote as a negative figure.
-    - `Income Tax - non-cash`: Extract `Deferred income tax expense` from the Consolidated Income Tax footnote as a negative figure.
+    - `Income Tax - cash`: Extract strictly `Current income tax expense` from the Consolidated Income Tax footnote as a negative figure. Never extract the combined face-level `Income taxes` total into `Income Tax - cash`, because that total already includes deferred income tax.
+    - `Income Tax - non-cash`: Extract strictly `Deferred income tax expense` from the Consolidated Income Tax footnote as a negative figure.
 17. **Forex Gains vs. Forex Losses:** Check the Finance / Other Financial Results footnote for `Net foreign exchange gains/(losses)`. If the net figure for the year is a gain, record it in `Forex Gains` (positive) and leave `Forex Losses` as `"N/A"`. If the net figure is a loss, record it in `Forex Losses` (negative in parentheses) and leave `Forex Gains` as `"N/A"`. Never extract isolated narrative sub-items when a net FX line is reported.
 18. **Extraordinary Losses - cash / non-cash:** Extract non-operating one-off derivative or fair value liability re-measurement losses (e.g., `Fair value re-measurement of derivative liabilities`) from the financial results footnote as a negative figure.
 19. **Number of Employees:** Extract year-end closing headcount (`Total number of employees (in headcount)` or `Number of employees at year-end`). Never extract `Average number of employees` or `FTE` when closing year-end headcount is present in the report.
@@ -152,7 +153,7 @@ def build_rag_recovery_user_prompt(
     )
 ```
 
-### RAG RECOVERY NODE
+### RAG NODE
 ```python
 from typing import Any, Dict, List, Optional, Tuple, Set
 import logging
@@ -248,6 +249,8 @@ _QUERY_EXPANSIONS = {
     "general costs": "Total other operating expenses contractor costs housing IT marketing",
     "income from other finan assets - cash": "Finance income finance expense central banks",
     "income from other finan assets- non-cash": "Other financial results fair value re-measurement FVPL",
+    "income tax - cash": "Current income tax expense income taxes breakdown",
+    "income tax - non-cash": "Deferred income tax expense income taxes breakdown",
     "forex losses": "Other financial results net foreign exchange gains losses",
     "forex gains": "Other financial results net foreign exchange gains losses",
     "extraordinary losses - cash": "Other financial results fair value re-measurement derivative liability",
@@ -267,7 +270,7 @@ _DOMAIN_TERMS = {
     "guarantee", "guarantees", "commitment", "commitments", "contingency",
     "contingencies", "borrowing", "borrowings", "currency", "auditor",
     "ifrs", "gaap", "exchange", "derivative", "fvpl", "re-measurement",
-    "finance", "operating", "expenses",
+    "finance", "operating", "expenses", "current", "tax", "taxes",
 }
 
 _INCOME_STATEMENT_EXPENSE_VARS = {
@@ -794,6 +797,15 @@ def _enforce_income_statement_signs(
                     item["answer"] = f"({cleaned})"
 
 
+def _clear_item(item: Dict[str, Any]) -> None:
+    item["answer"] = "N/A"
+    item["page_number"] = -1
+    item["source_fields"] = []
+    item["source_link"] = "N/A"
+    item["source_text"] = None
+    item["formula"] = None
+
+
 def _reconcile_income_statement_lines(
     answers_by_year: Dict[Any, List[Dict[str, Any]]],
     errors: List[str],
@@ -877,17 +889,55 @@ def _reconcile_income_statement_lines(
                             f"General Costs ({year}) adjusted to residual: {gen_item['answer']}"
                         )
 
+        # Prevent lease interest expense from double-counting when Finance expense is already netted
+        fin_cash_item = by_var.get("income from other finan assets - cash")
+        int_paid_noncash = by_var.get("interest paid - non-cash")
+        if fin_cash_item and int_paid_noncash:
+            fin_fields = _normalize_text(" ".join(fin_cash_item.get("source_fields") or []))
+            ip_nc_val = _signed_number(int_paid_noncash.get("answer"))
+            ip_nc_blob = _normalize_text(
+                " ".join(int_paid_noncash.get("source_fields") or [])
+                + " "
+                + str(int_paid_noncash.get("source_heading") or "")
+                + " "
+                + str(int_paid_noncash.get("source_text") or "")
+            )
+            if (
+                ip_nc_val is not None
+                and "finance expense" in fin_fields
+                and ("lease" in ip_nc_blob or "interest expense" in ip_nc_blob)
+            ):
+                _clear_item(int_paid_noncash)
+                errors.append(
+                    f"Interest Paid - non-cash ({year}) cleared because Finance expense already nets lease interest"
+                )
+
+        # Prevent Income Tax - cash from using total Income taxes when Deferred income tax is separate
+        tax_cash_item = by_var.get("income tax - cash")
+        tax_noncash_item = by_var.get("income tax - non-cash")
+        if tax_cash_item and tax_noncash_item:
+            tc_val = _signed_number(tax_cash_item.get("answer"))
+            tnc_val = _signed_number(tax_noncash_item.get("answer"))
+            tc_fields = _normalize_text(" ".join(tax_cash_item.get("source_fields") or []))
+            if (
+                tc_val is not None
+                and tnc_val is not None
+                and "current" not in tc_fields
+                and abs(tc_val) > abs(tnc_val)
+            ):
+                tax_cash_item["answer"] = _format_signed(tc_val - tnc_val)
+                tax_cash_item["formula"] = "reconciled residual"
+                errors.append(
+                    f"Income Tax - cash ({year}) adjusted by removing deferred tax: {tax_cash_item['answer']}"
+                )
+
         forex_gains = by_var.get("forex gains")
         forex_losses = by_var.get("forex losses")
         if forex_gains and forex_losses:
             fg_val = _signed_number(forex_gains.get("answer"))
             fl_val = _signed_number(forex_losses.get("answer"))
             if fg_val is not None and fl_val is not None and abs(fl_val) > abs(fg_val):
-                forex_gains["answer"] = "N/A"
-                forex_gains["page_number"] = -1
-                forex_gains["source_fields"] = []
-                forex_gains["source_link"] = "N/A"
-                forex_gains["source_text"] = None
+                _clear_item(forex_gains)
                 errors.append(
                     f"Forex Gains ({year}) cleared because net Forex Losses ({forex_losses['answer']}) applies"
                 )
@@ -909,12 +959,7 @@ def _reconcile_income_statement_lines(
                     + str(div_item.get("source_text") or "")
                 )
                 if "changes in equity" in src_blob or "retained earnings" in src_blob:
-                    div_item["answer"] = "N/A"
-                    div_item["page_number"] = -1
-                    div_item["source_fields"] = []
-                    div_item["source_link"] = "N/A"
-                    div_item["source_text"] = None
-                    div_item["formula"] = None
+                    _clear_item(div_item)
 
 
 def _compute_income_statement_subtotals(
