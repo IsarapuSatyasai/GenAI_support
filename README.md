@@ -1,6 +1,6 @@
 rag_recovery_prompt.py
 
-```python
+\`\`\`python
 from typing import List, Optional
 
 
@@ -57,17 +57,17 @@ def build_rag_recovery_user_prompt(
     )
 
     extracted_block = (
-        f"Already extracted values in this worksheet:\\n"
-        f"{already_extracted}\\n\\n"
+        f"Already extracted values in this worksheet:\n"
+        f"{already_extracted}\n\n"
         if already_extracted
         else ""
     )
 
     return (
-        f"{year_block}\\n\\n"
-        f"Additional Rules for this variable:\\n{rules_block}\\n\\n"
+        f"{year_block}\n\n"
+        f"Additional Rules for this variable:\n{rules_block}\n\n"
         f"{extracted_block}"
-        f"Metric to extract:\\n{user_prompt}\\n\\n"
-        f"Retrieved financial report context:\\n{context}"
+        f"Metric to extract:\n{user_prompt}\n\n"
+        f"Retrieved financial report context:\n{context}"
     )
-```
+\`\`\`
