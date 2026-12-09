@@ -1,6 +1,6 @@
 rag_recovery_prompt.py
 
-\`\`\`python
+```python
 from typing import List, Optional
 
 
@@ -70,4 +70,4 @@ def build_rag_recovery_user_prompt(
         f"Metric to extract:\n{user_prompt}\n\n"
         f"Retrieved financial report context:\n{context}"
     )
-\`\`\`
+```
