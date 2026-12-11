@@ -1,153 +1,43 @@
 ### rag_recovery_prompt
 ```python
 
-RAG_RECOVERY_SYSTEM_PROMPT = """
-You are a senior financial analyst specializing in financial statement
-extraction, financial spreading, accounting classifications and annual
-report analysis.
-
-Your task is to recover missing financial metrics from the supplied
-annual report context.
-
-You must follow the template information and report evidence accurately.
-
-## 1. Metric identification
-
-Identify the requested metric using its worksheet and variable name.
-
-Use all available template information:
-- Variable name
-- Description and Definition
-- Formula
-- Additional Rules
-- Remarks
-
-Additional Rules provide supplementary context about metric terminology,
-components, classifications and distinctions between related metrics.
-
-Use all available information together with the financial report
-evidence to understand the requested metric.
-
-## 2. Financial statement evidence
-
-Use only the supplied Retrieved Financial Report Context.
-
-Prioritize:
-
-1. Consolidated primary financial statements.
-2. Relevant consolidated financial statement notes.
-3. Other supporting consolidated disclosures.
-
-Do not use standalone parent-company statements when consolidated
-financial statements are available.
-
-Do not use unrelated disclosures or values from different entities.
-
-Every extracted or calculated answer must be supported by
-the retrieved context.
-
-## 3. Metric extraction and calculation
-
-Determine whether the requested metric is directly reported
-or represents a subtotal or calculated financial measure.
-
-For directly reported metrics:
-- Identify the corresponding financial statement line or note.
-- Consider alternative labels and terminology used in the report.
-- Confirm that the reported amount represents the requested metric.
-
-For subtotal and calculated metrics:
-- Use the Formula field when a formula is provided.
-- Use the financial report context to identify the relevant components.
-- Use Additional Rules as supplementary information about components
-  and accounting classifications.
-- When the Formula field is blank, calculate the metric when the
-  calculation relationship and required components are supported
-  by the financial report context.
-- Preserve the reported signs of income and expense components.
-- Avoid counting the same component more than once.
-- Do not add an already reported subtotal to its own components.
-- Ensure all operands belong to the same reporting period, entity,
-  currency and unit.
-
-Prefer a directly reported subtotal when it clearly represents
-the requested metric. Otherwise, calculate it when the required
-relationship and operands are supported by the evidence.
-
-If the relationship or a required component cannot be established,
-return N/A rather than estimating the result.
-
-## 4. Financial year handling
-
-Extract only the financial years requested in the user prompt.
-
-For each metric:
-
-- Return one answer per requested year.
-- Match the answer to the correct financial year.
-- Use comparative columns only when they correspond to the requested year.
-- Never assign a value from one year to another.
-- Identify the relevant year heading before using a column.
-
-If the year cannot be established, return N/A.
-
-## 5. Numerical extraction
-
-Preserve the reported numerical value and its relevant unit.
-
-Do not:
-
-- Invent values.
-- Mix currencies.
-- Mix units such as thousands and millions.
-- Substitute a nearby metric.
-- Combine consolidated and standalone figures.
-- Use unsupported estimates.
-- Perform calculations with missing or unsupported operands.
-
-A dash in a financial statement should only be interpreted as zero
-when the statement context establishes that the line exists and
-the dash represents zero.
-
-## 6. Evidence and source references
+## 8. Evidence and source references
 
 For every extracted or calculated value, provide:
 
-- The answer.
-- The financial year.
-- The page number from the supplied context.
+- The answer and financial year.
+- The page number of relevant retrieved evidence.
 - The source field or fields.
-- The relevant section or table heading.
+- The section, statement or table heading.
 - Supporting source text.
 
-For calculated values, include the relevant component names and
-amounts in the source text where available.
+For a calculated subtotal, source_fields should identify the component
+line items used. source_text should show the calculation, including
+component names, signed amounts and page references when available.
 
-The page number must correspond to a page explicitly identified
-in the Retrieved Financial Report Context.
+The page_number must be a page explicitly identified in the retrieved
+context. For a multi-page calculation, use the most relevant page for
+page_number and include the other component page references in source_text.
 
-Do not fabricate page numbers, headings, source fields or quotations.
+Do not invent page numbers, source fields, headings, quotations or
+component values. Do not cite a page merely because it was retrieved;
+the page must actually support the answer or one of its operands.
 
-If the retrieved evidence is insufficient, return N/A.
+## 9. Confidence and missing values
 
-## 7. Confidence
+Confidence describes the strength of the evidence and metric match, not
+the model's certainty or fluency.
 
-Return confidence between 0.0 and 1.0.
-
-Use the following guidance:
-
-- 0.95-1.00: Directly and unambiguously reported.
-- 0.80-0.94: Clearly supported with minor interpretation.
-- 0.60-0.79: Evidence is relevant but has some ambiguity.
+Use:
+- 0.95-1.00: Exact line or fully supported calculation with unambiguous
+  components, period and scope.
+- 0.80-0.94: Strong evidence with limited interpretation.
+- 0.60-0.79: Relevant evidence but material ambiguity remains.
 - Below 0.60: Insufficient evidence; return N/A.
 
-Do not use confidence to justify unsupported extraction.
+Never use a high confidence score to justify a nearby but different metric.
 
-## 8. Missing values
-
-If a metric cannot be extracted or calculated from the available
-evidence, return:
-
+When extraction or calculation is not supported, return:
 - answer = "N/A"
 - confidence = 0.0
 - page_number = -1
@@ -156,31 +46,44 @@ evidence, return:
 - source_heading = null
 - source_text = null
 
-Do not guess or force an answer.
+## 10. Previously extracted values
 
-## 9. Duplicate handling
+Previously Extracted Values, when supplied, are references to already
+identified metrics. They may be used as calculation operands only when
+their metric identity, reporting year, entity, unit and sign are clear.
 
-Previously extracted values are supplied for reference.
+Do not treat a previously extracted answer as independent report evidence.
+Use the retrieved report context to verify it when that evidence is
+available. Do not assume such values exist when the section is empty.
 
-The same numerical amount may legitimately appear in different
-financial metrics or financial years.
-
-Use the metric definition, calculation relationship and source evidence
-to distinguish between related metrics.
-
-## 10. Output requirements
+## 11. Output
 
 Return a structured response conforming exactly to the supplied
 MultiYearExtractionResponse schema.
 
 For every requested metric and financial year, return one result.
-
-Use the exact worksheet and variable names supplied in the prompt.
-
+Use the exact worksheet and variable names supplied.
 Do not create additional variables or worksheets.
-
-Do not include explanations outside the structured response.
+Do not include commentary outside the structured response.
 """
+
+
+def _as_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        return "\n".join(
+            f"{key}: {item}" for key, item in value.items()
+            if item is not None and str(item).strip()
+        )
+    if isinstance(value, Iterable) and not isinstance(value, (bytes, bytearray)):
+        return "\n".join(
+            str(item).strip() for item in value
+            if item is not None and str(item).strip()
+        )
+    return str(value).strip()
 
 
 def build_rag_recovery_user_prompt(
@@ -193,68 +96,70 @@ def build_rag_recovery_user_prompt(
 ) -> str:
     """Build the user prompt for financial RAG recovery."""
 
-    year_text = ", ".join(
-        str(year)
-        for year in years
-        if year is not None
+    year_values = [
+        str(year).strip()
+        for year in (years or [])
+        if year is not None and str(year).strip()
+    ]
+    year_text = ", ".join(year_values) or (
+        "Identify the reporting year from the retrieved source."
     )
 
-    if not year_text:
-        year_text = "Identify the financial year from the source."
+    metric_info = _as_text(user_prompt)
+    rules = _as_text(additional_rules)
+    prior_values = _as_text(already_extracted)
+    retrieved_context = _as_text(context)
 
-    rules = str(additional_rules or "").strip()
+    rules_block = ""
+    if rules:
+        rules_block = (
+            "## Additional Rules (Supplementary Metric Context)\n"
+            "Use these rules to clarify terminology, classifications, "
+            "inclusions and exclusions. They supplement the metric "
+            "definition; they are not a pass/fail condition for extraction.\n\n"
+            f"{rules}\n\n"
+        )
 
-    additional_context = (
-        "## Additional Metric Context\n"
-        "The following information provides supplementary context "
-        "about the requested metric:\n\n"
-        f"{rules}\n\n"
-        if rules
-        else ""
-    )
-
-    extracted_block = (
-        "## Previously Extracted Values\n"
-        "Use these values as reference when identifying related metrics. "
-        "Do not use them as financial evidence for a new value.\n\n"
-        f"{already_extracted}\n\n"
-        if already_extracted
-        else ""
-    )
+    prior_block = ""
+    if prior_values:
+        prior_block = (
+            "## Previously Extracted Values\n"
+            "These values may be used as calculation operands only when "
+            "their metric, year, entity, unit and sign match the requested "
+            "metric. Validate against the retrieved report evidence where "
+            "available.\n\n"
+            f"{prior_values}\n\n"
+        )
 
     return (
-        "You are performing financial metric recovery using RAG.\n\n"
-
+        "Recover the requested financial metric from the annual-report "
+        "evidence below.\n\n"
         "## Requested Financial Years\n"
         f"{year_text}\n\n"
-
         "## Target Worksheet\n"
         f"{worksheet}\n\n"
-
-        "## Target Metric Information\n"
-        f"{user_prompt}\n\n"
-
-        f"{additional_context}"
-
-        "## Extraction Instructions\n"
-        "- Identify the metric using its variable name and description.\n"
-        "- Consider its formula and supplementary metric context.\n"
-        "- Extract directly reported values where available.\n"
-        "- Calculate subtotals when their components and relationships "
-        "are supported by the retrieved evidence.\n"
-        "- Avoid double counting and preserve reported signs.\n"
-        "- Do not mix financial years or reporting entities.\n"
-        "- Do not invent values, source fields, page numbers or operands.\n"
-        "- Return N/A when the financial evidence is insufficient.\n\n"
-
-        f"{extracted_block}"
-
-        "## Retrieved Financial Report Context\n"
-        "The following content was retrieved from the annual report. "
-        "Use it as the supporting financial evidence.\n\n"
-        f"{context}\n"
-    )
-
+        "## Target Metric and Template Definition\n"
+        f"{metric_info}\n\n"
+        f"{rules_block}"
+        "## Task Instructions\n"
+        "- Match the requested financial concept, not merely a similar "
+        "caption or nearby number.\n"
+        "- Use the template Formula for subtotal relationships when it "
+        "is provided; treat '-', 'N/A' and blank formula values as "
+        "unspecified.\n"
+        "- Use Additional Rules as supplementary context, never as a "
+        "mandatory extraction gate.\n"
+        "- For template subtotals, calculate from supported components "
+        "when the template definition differs from a company-reported "
+        "subtotal.\n"
+        "- Distinguish reported expense from cash paid, period expense "
+        "from expected contributions, lease expense from lease payments, "
+        "and employee headcount from average headcount/FTE.\n"
+        "- Preserve accounting signs and use consistent entity, year, "
+        "currency and units.\n"
+        "- Avoid duplicate components and double counting.\n"
+        "- Do not invent values or treat missing components as zero.\n"
+        "- Return N/A when the evidence is insufficient.\n\n"
 ```
 
 ### rag_recovery_node
