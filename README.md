@@ -383,6 +383,7 @@ from prompts.rag_recovery_prompt import (
 )
 from prompts.user_prompt import get_user_prompt
 
+TEST_WORKSHEET = "Income_Statement"
 
 logger = logging.getLogger(__name__)
 
@@ -978,7 +979,12 @@ def _build_llm(settings: Any):
 def rag_recovery(state: FinancialGraphState) -> dict:
     """Run financial RAG extraction and retry missing metrics."""
 
-    metrics = list(state.get("excel_data", []) or [])
+    metrics = [
+        metric.copy()
+        for metric in (state.get("excel_data", []) or [])
+        if not TEST_WORKSHEET
+        or metric.get("worksheet") == TEST_WORKSHEET
+    ]
     errors = list(state.get("errors", []) or [])
 
     if not metrics:
@@ -987,11 +993,13 @@ def rag_recovery(state: FinancialGraphState) -> dict:
             "answers": [],
             "answers_by_year": {},
             "years": [],
-            "errors": errors + ["No template metrics supplied."],
+            "errors": errors + [
+                f"No template metrics supplied for worksheet: "
+                f"{TEST_WORKSHEET}."
+            ],
             "use_rag": False,
         }
 
-    # Ensure Additional Rules are present in each metric.
     for metric in metrics:
         metric["additional_rules"] = _metric_additional_rules(metric)
 
@@ -1011,7 +1019,6 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         state.get("selected_pages", []) or [],
         key=_page_number,
     )
-
     pages = _filter_pages(pages)
 
     if not pages:
@@ -1044,12 +1051,10 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         _safe_int(getattr(settings, "rag_chunk_size", 2000), 2000),
         500,
     )
-
     chunk_overlap = max(
         _safe_int(getattr(settings, "rag_chunk_overlap", 200), 200),
         0,
     )
-
     retrieve_k = max(
         _safe_int(
             getattr(settings, "rag_similarity_top_k", 12),
@@ -1057,7 +1062,6 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         ),
         1,
     )
-
     retrieve_multiplier = max(
         _safe_int(
             getattr(settings, "rag_retrieve_multiplier", 1),
@@ -1065,7 +1069,6 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         ),
         1,
     )
-
     retrieve_k *= retrieve_multiplier
 
     try:
@@ -1086,7 +1089,9 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         )
 
         if vectorstore is None:
-            raise ValueError("No valid documents available for indexing.")
+            raise ValueError(
+                "No valid documents available for indexing."
+            )
 
         structured_llm = _build_llm(settings)
 
@@ -1106,7 +1111,6 @@ def rag_recovery(state: FinancialGraphState) -> dict:
 
     primary_docs = _primary_statement_docs(pages)
 
-    # First retrieval pass.
     _extract_metric_pass(
         metrics=metrics,
         years=years,
@@ -1119,7 +1123,6 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         errors=errors,
     )
 
-    # Retry only metrics that remain missing.
     retry_metrics = [
         metric
         for metric in metrics
@@ -1151,5 +1154,6 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         "use_rag": True,
         "rag_collection_name": "in-memory-chroma",
     }
+
 
 ```
