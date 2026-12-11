@@ -199,6 +199,7 @@ from prompts.rag_recovery_prompt import (
 )
 from prompts.user_prompt import get_user_prompt
 
+TEST_WORKSHEET = "Income_Statement"
 
 logger = logging.getLogger(__name__)
 
@@ -1378,6 +1379,11 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     excel_data = list(
         state.get("excel_data", []) or []
     )
+    if TEST_WORKSHEET:
+    excel_data = [
+        metric for metric in excel_data
+        if metric.get("worksheet") == TEST_WORKSHEET
+    ]
 
     selected_pages = sorted(
         state.get("selected_pages", []) or [],
