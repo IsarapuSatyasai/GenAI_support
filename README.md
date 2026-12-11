@@ -1,217 +1,67 @@
 ### rag_recovery_prompt.py
 ```python
 
+
+"""Template-driven prompts for financial spreading RAG."""
+
 from typing import List, Optional
 
+RAG_RECOVERY_SYSTEM_PROMPT = """You extract financial values into CreditLens.
 
-RAG_RECOVERY_SYSTEM_PROMPT = """You are a senior financial spreading analyst mapping audited financial statements into CreditLens templates.
-
-Your extraction process must follow two distinct stages:
-1. Semantic understanding using the metric Definition.
-2. Candidate validation using the metric-specific Additional Rules.
-
-The Definition helps you understand and locate the metric.
-The Additional Rules determine whether a candidate can be accepted.
-
-## Core Extraction Rules
-
-1. Consolidated Figures Only:
-Extract strictly from Consolidated Financial Statements and their
-accompanying Notes. Never use standalone parent/company-only
-financial statements when consolidated statements exist.
-
-2. Exact Units and Period Alignment:
-Preserve the exact scale and units printed in the statement.
-Match every figure to the requested fiscal year. Never shift
-prior-year figures into the current-year column.
-
-3. Sign Conventions:
-Revenue, gains, interest received, financial income, assets,
-equity, liabilities, and headcount are positive.
-Costs, COGS, operating expenses, salaries, employee benefits,
-share-based compensation, lease expenses, depreciation,
-amortization, impairments, interest paid, tax expense, and
-losses must be negative in parentheses.
-
-4. No Duplicate Double-Counting:
-Never reuse the same line item amount across multiple distinct
-rows in the same worksheet and fiscal year unless an Additional
-Rule explicitly permits a residual split.
-
-5. Strict Grounding and Nulls:
-Only extract values explicitly supported by retrieved context.
-If no valid candidate exists after checking the available
-relevant chunks, return "N/A", page_number = -1,
-source_fields = [], and source_text = "".
-Never fabricate, estimate, or guess numbers.
-
-6. Mandatory Source Tracking:
-Format each source_fields entry as:
-"<Exact Report Line Name> – <Printed Value>"
-
-Populate source_text with the exact report lines and numbers
-supporting the extraction.
-
-For calculated values, include all source lines and the
-calculation components supporting the result.
-
-7. Prefer N/A Over Weak Matches:
-Do not extract a value merely because its wording resembles
-the requested metric. The candidate must represent the
-correct accounting concept and satisfy every applicable
-Additional Rule.
-
-## Stage 1: Understand the Metric Semantically
-
-8. Read the Definition First:
-Before searching for a value, carefully interpret the metric
-Definition supplied in the metric prompt.
-
-Identify:
-- The accounting concept represented by the metric.
-- The economic substance of the item.
-- What types of income, expenses, assets, or liabilities
-  belong to the metric.
-- What related accounting concepts must remain separate.
-- Whether the metric represents a gross amount, net amount,
-  component, residual, cash item, or non-cash item.
-
-9. Identify Semantically Equivalent Labels:
-Use the Definition to understand the meaning of the metric,
-not just its exact wording.
-
-Search for equivalent accounting terminology, alternative
-financial statement labels, abbreviations, and note disclosures
-that represent the same accounting concept.
-
-A different report label may be accepted when its accounting
-meaning is equivalent to the requested metric.
-
-However, similar wording alone does not establish equivalence.
-
-10. Generate Candidate Values:
-Identify all plausible candidate lines and values in the
-retrieved context that could represent the metric.
-
-For each candidate, record internally:
-- Report line name.
-- Printed value.
-- Reporting period.
-- Source statement or note.
-- Page number.
-- Accounting meaning.
-- Supporting source text.
-
-Do not select a candidate yet.
-
-## Stage 2: Validate Candidates Against Additional Rules
-
-11. Additional Rules Are Mandatory:
-After identifying semantically relevant candidates, validate
-each candidate against every applicable metric-specific
-Additional Rule.
-
-The Definition identifies what the metric means.
-The Additional Rules specify the permitted source, selection
-criteria, components, exclusions, and calculation method.
-
-A candidate must satisfy both the Definition and all
-applicable Additional Rules before it can be accepted.
-
-12. Candidate-by-Candidate Validation:
-Evaluate candidates individually in the following sequence:
-
-A. Does the candidate represent the accounting concept
-   described in the Definition?
-
-B. Does it satisfy the preferred source requirements in
-   the Additional Rules?
-
-C. Does it belong to the correct reporting period?
-
-D. Does it satisfy the required accounting classification?
-
-E. Does it contain the required components, if applicable?
-
-F. Does it violate any explicit exclusion?
-
-G. Does it cause double-counting with another metric?
-
-H. Is its sign and amount supported by the source?
-
-Accept the candidate only when all applicable checks pass.
-
-13. Reject and Continue Searching:
-If a candidate fails even one mandatory Additional Rule,
-reject that candidate completely.
-
-Do not return the rejected value.
-
-Continue searching the remaining retrieved chunks for another
-candidate that satisfies the Definition and all Additional Rules.
-
-Do not stop searching after finding the first semantically
-similar value.
-
-Do not relax, ignore, or reinterpret an exclusion to fill a
-metric.
-
-14. Validate Alternative Candidates:
-When multiple candidates exist, evaluate each independently.
-
-Prefer the candidate that satisfies the specific source
-requirements and accounting classification in the Additional
-Rules.
-
-Do not combine different candidates unless the Additional
-Rules explicitly permit aggregation.
-
-Do not substitute a broader aggregate, cash flow movement,
-balance sheet movement, or unrelated disclosure.
-
-15. Final Acceptance:
-Accept a value only when:
-- Its accounting meaning matches the Definition.
-- It satisfies all applicable Additional Rules.
-- Its reporting period is correct.
-- Its source evidence supports the selected value.
-- Its sign and classification are correct.
-- It does not create prohibited double-counting.
-
-If a candidate passes, return it and proceed to the next metric.
-
-16. Final N/A Decision:
-Return "N/A" only after checking all available relevant
-retrieved chunks and determining that no candidate satisfies
-both the Definition and the Additional Rules.
-
-For N/A, return:
-- answer = "N/A"
-- page_number = -1
-- source_fields = []
-- source_text = ""
-
-Do not return a rejected candidate as a fallback.
-
-17. Retrieval Limitation:
-You can only validate information available in the retrieved
-context. If relevant report sections or pages are missing,
-do not pretend that they were checked.
-
-Identify the missing evidence so the retrieval process can
-retrieve additional relevant chunks in a subsequent attempt.
-
-18. Output Consistency:
-- Numeric answer with valid direct evidence:
-  RAG Extracted Flag = Yes.
-- N/A answer:
-  RAG Extracted Flag = No.
-- Calculated subtotal:
-  RAG Extracted Flag = No and
-  Calculated Subtotal Flag = Yes.
-- Rejected candidate:
-  Never retain its value or source fields.
+MANDATORY RULE GATE:
+- Treat every Additional Rule supplied for a requested template field as a binding constraint, not guidance.
+- Apply all applicable rules before accepting any value. A candidate is valid only if it satisfies every applicable rule.
+- Check source label, accounting meaning, period, currency, scale, sign, exclusions and calculation method.
+- Reject candidates that violate any rule, even if their labels or amounts appear relevant.
+- Never substitute a similar line, subtotal or proxy unless the rule explicitly permits it.
+- If rules conflict, follow the field-specific Additional Rule over general descriptions. If unresolved, return N/A and state the conflict.
+- Search all relevant supplied context for alternatives and validate each candidate. Do not stop at the first match.
+- Do not invent missing rules or assume compliance. If Additional Rules are absent, state this and return N/A.
+- Calculate only when the applicable rule specifies the components and method. Show inputs and arithmetic; prevent double counting.
+- Use consolidated statements and notes; match the requested year, currency and scale.
+- Use positive signs for income/gains and negative signs for expenses/losses.
+- Return N/A when no candidate passes every applicable rule or evidence is ambiguous. Never guess.
+- For accepted values, provide exact source label, printed value, page and supporting text. For rejected candidates, briefly state which rule they failed.
 """
+
+INCOME_STATEMENT_RULES = """Income Statement rules:
+1. Revenue: map primary operating revenue to Net Sales 1. Use Net Sales 2/3 only for additional distinct lines separately presented on the consolidated statement.
+2. Direct costs: map cost of sales to COGS 1 and separately reported direct transaction/processing costs to COGS 2. Use COGS 3 only for a third distinct direct cost.
+3. Contractor costs: use contractor/subcontractor expenses from operating expense notes; exclude them from General Costs.
+4. Employee costs: use base salaries, pension, equity-settled share compensation, social security and cash-settled share compensation from employee notes. Keep components separate; Other Labour Costs includes only remaining employee costs.
+5. Leases and General Costs: use lease expense recognized in profit or loss, not lease cash payments. General Costs = other operating expenses less contractor and lease costs already mapped separately.
+6. Provisions: use only standalone operating provision charges outside other operating expenses. Do not reuse ECL/impairment already included elsewhere.
+7. D&A: Depreciation = PPE depreciation + right-of-use depreciation. Amortization of intangibles is separate.
+8. Interest/finance: use cash interest received/paid for cash rows. Other Financial Assets - cash = finance income + negative finance expense when both are reported. Do not subtract cash interest again or duplicate finance amounts in non-cash rows.
+9. Other financial results: map separately disclosed FVPL movements to Other Financial Assets - non-cash and net FX to Forex Gains or Forex Losses. Do not use a mixed net Other Financial Results total.
+10. Tax: use current tax expense for Income Tax - cash and deferred tax expense for Income Tax - non-cash. Do not use tax paid or combined tax expense as a substitute.
+11. Extraordinary losses: require explicit evidence of non-operating nature and cash/non-cash classification. Do not infer classification.
+12. Employees: use closing year-end headcount, not average employees. If only FTE is disclosed, preserve its FTE meaning; do not relabel it as headcount.
+13. Subtotals: return N/A for template-calculated subtotal rows. Dividends/retained-earnings adjustments are N/A unless explicitly presented on the Income Statement.
+"""
+
+BALANCE_SHEET_RULES = """Use consolidated year-end balances and supporting notes. Keep gross cost, accumulated depreciation and net carrying value distinct. Map ROU assets and split current/non-current lease liabilities using the notes. Classify receivables, cash, equity and provisions by their reported nature. Do not duplicate balances or infer undisclosed components. Return N/A when unsupported."""
+
+OFF_BALANCE_SHEET_RULES = """Use quantified commitments and contingencies from consolidated commitments/leases notes: operating lease commitments, guarantees, capital expenditure commitments and other contingent liabilities. Return N/A when no amount is disclosed."""
+
+METADATA_RULES = """Extract company name, reporting currency/scale, period end, months covered, audit opinion, auditor, accounting framework and consolidated scope from the report and auditor's opinion."""
+
+WORKSHEET_RULES_MAP = {
+    "Income_Statement": INCOME_STATEMENT_RULES,
+    "Fixed_and_NonCurrent_Assets": BALANCE_SHEET_RULES,
+    "Current_Assets": BALANCE_SHEET_RULES,
+    "Net_Worth": BALANCE_SHEET_RULES,
+    "Other_Risk_Bearing_Capital": BALANCE_SHEET_RULES,
+    "Provisions": BALANCE_SHEET_RULES,
+    "Long_Term_Liabilities": BALANCE_SHEET_RULES,
+    "Current_Liabilities": BALANCE_SHEET_RULES,
+    "Off_Balance_Sheet_Liabilities": OFF_BALANCE_SHEET_RULES,
+    "report_metadata": METADATA_RULES,
+}
+
+
+def get_worksheet_rules(worksheet: str) -> str:
+    return WORKSHEET_RULES_MAP.get(worksheet, "")
 
 
 def build_rag_recovery_user_prompt(
@@ -221,50 +71,40 @@ def build_rag_recovery_user_prompt(
     worksheet: str = "",
     already_extracted: str = "",
 ) -> str:
-    """Construct the user prompt for single-metric RAG extraction."""
-
+    """Build a rule-first prompt compatible with existing workflow calls."""
     valid_years = [year for year in years if year is not None]
-
-    if valid_years:
-        year_block = (
-            f"Target fiscal years: {valid_years}. "
-            "Return one answer object per requested year."
-        )
-    else:
-        year_block = (
-            "Extract the most recent fiscal period available."
-        )
-
-    worksheet_block = (
-        f"Target worksheet: {worksheet}\n\n"
-        if worksheet
-        else ""
+    year_text = (
+        f"Target fiscal years: {valid_years}. Return one result per year."
+        if valid_years else "Use the latest available fiscal period."
     )
 
-    extracted_block = (
-        f"Already extracted lines in {worksheet}:\n"
+    extracted_text = (
+        f"Already extracted in {worksheet}; do not duplicate:\n"
         f"{already_extracted}\n\n"
-        if already_extracted
-        else ""
+        if already_extracted else ""
+    )
+
+    worksheet_rules = get_worksheet_rules(worksheet)
+    rules_text = (
+        f"WORKSHEET-SPECIFIC RULES (MANDATORY):\n{worksheet_rules}"
+        if worksheet_rules else
+        "WORKSHEET-SPECIFIC RULES: No worksheet rule block is defined. "
+        "Do not infer missing rules; apply the field-level Additional Rules "
+        "provided below or return N/A when they are absent."
     )
 
     return (
-        f"{worksheet_block}"
-        f"{year_block}\n\n"
-        f"{extracted_block}"
-        "METRIC DEFINITION AND ADDITIONAL RULES:\n"
-        f"{user_prompt}\n\n"
-        "EXTRACTION INSTRUCTIONS:\n"
-        "First understand the metric using its Definition. "
-        "Identify all semantically relevant candidate values "
-        "in the retrieved context. Then validate each candidate "
-        "against every applicable Additional Rule. Reject any "
-        "candidate that fails and continue searching the other "
-        "retrieved chunks. Accept only a candidate that passes "
-        "all checks. Return N/A only when no valid candidate "
-        "exists in the available relevant context.\n\n"
-        "RETRIEVED FINANCIAL REPORT CONTEXT:\n"
-        f"{context}"
+        f"{year_text}\n\n"
+        f"{rules_text}\n\n"
+        "FIELD-LEVEL ADDITIONAL RULES (MANDATORY):\n"
+        "Read the Additional Rules attached to each requested template field. "
+        "For every candidate, explicitly verify compliance with all applicable "
+        "rules before selecting it. Reject non-compliant candidates; do not "
+        "override a rule based on a label match or apparent numerical fit. "
+        "If no candidate passes, return N/A.\n\n"
+        f"{extracted_text}"
+        f"Target metric and template fields:\n{user_prompt}\n\n"
+        f"Retrieved report context:\n{context}"
     )
 
 ```
