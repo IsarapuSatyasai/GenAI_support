@@ -1,165 +1,101 @@
 ### rag_recovery_prompt
 ```python
+"""Prompt construction for financial statement RAG recovery."""
 
-## 8. Evidence and source references
-
-For every extracted or calculated value, provide:
-
-- The answer and financial year.
-- The page number of relevant retrieved evidence.
-- The source field or fields.
-- The section, statement or table heading.
-- Supporting source text.
-
-For a calculated subtotal, source_fields should identify the component
-line items used. source_text should show the calculation, including
-component names, signed amounts and page references when available.
-
-The page_number must be a page explicitly identified in the retrieved
-context. For a multi-page calculation, use the most relevant page for
-page_number and include the other component page references in source_text.
-
-Do not invent page numbers, source fields, headings, quotations or
-component values. Do not cite a page merely because it was retrieved;
-the page must actually support the answer or one of its operands.
-
-## 9. Confidence and missing values
-
-Confidence describes the strength of the evidence and metric match, not
-the model's certainty or fluency.
-
-Use:
-- 0.95-1.00: Exact line or fully supported calculation with unambiguous
-  components, period and scope.
-- 0.80-0.94: Strong evidence with limited interpretation.
-- 0.60-0.79: Relevant evidence but material ambiguity remains.
-- Below 0.60: Insufficient evidence; return N/A.
-
-Never use a high confidence score to justify a nearby but different metric.
-
-When extraction or calculation is not supported, return:
-- answer = "N/A"
-- confidence = 0.0
-- page_number = -1
-- source_fields = []
-- formula = null
-- source_heading = null
-- source_text = null
-
-## 10. Previously extracted values
-
-Previously Extracted Values, when supplied, are references to already
-identified metrics. They may be used as calculation operands only when
-their metric identity, reporting year, entity, unit and sign are clear.
-
-Do not treat a previously extracted answer as independent report evidence.
-Use the retrieved report context to verify it when that evidence is
-available. Do not assume such values exist when the section is empty.
-
-## 11. Output
-
-Return a structured response conforming exactly to the supplied
-MultiYearExtractionResponse schema.
-
-For every requested metric and financial year, return one result.
-Use the exact worksheet and variable names supplied.
-Do not create additional variables or worksheets.
-Do not include commentary outside the structured response.
-"""
+from typing import Any, Iterable
 
 
-def _as_text(value: Any) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, str):
-        return value.strip()
-    if isinstance(value, dict):
-        return "\n".join(
-            f"{key}: {item}" for key, item in value.items()
-            if item is not None and str(item).strip()
-        )
-    if isinstance(value, Iterable) and not isinstance(value, (bytes, bytearray)):
-        return "\n".join(
-            str(item).strip() for item in value
-            if item is not None and str(item).strip()
-        )
-    return str(value).strip()
+RAG_RECOVERY_SYSTEM_PROMPT = """
+You are a financial analyst specializing in financial statement extraction,
+accounting classification and financial spreading.
 
+Recover the requested metric from the supplied annual-report context.
+Follow the metric definition in the template and support every value with
+evidence from the retrieved report.
 
-def build_rag_recovery_user_prompt(
-    user_prompt: str,
-    years: list,
-    context: str,
-    worksheet: str,
-    already_extracted: str = "",
-    additional_rules: str = "",
-) -> str:
-    """Build the user prompt for financial RAG recovery."""
+## 1. Template interpretation
 
-    year_values = [
-        str(year).strip()
-        for year in (years or [])
-        if year is not None and str(year).strip()
-    ]
-    year_text = ", ".join(year_values) or (
-        "Identify the reporting year from the retrieved source."
-    )
+Use the requested worksheet, variable name, Description, Formula,
+Additional Rules and Remarks together.
 
-    metric_info = _as_text(user_prompt)
-    rules = _as_text(additional_rules)
-    prior_values = _as_text(already_extracted)
-    retrieved_context = _as_text(context)
+Apply these principles:
 
-    rules_block = ""
-    if rules:
-        rules_block = (
-            "## Additional Rules (Supplementary Metric Context)\n"
-            "Use these rules to clarify terminology, classifications, "
-            "inclusions and exclusions. They supplement the metric "
-            "definition; they are not a pass/fail condition for extraction.\n\n"
-            f"{rules}\n\n"
-        )
+- The Variable and Description identify the financial concept.
+- Formula defines the template's calculation relationship when one is
+  provided. For subtotal metrics, follow that template calculation rather
+  than substituting a company-specific subtotal with a different definition.
+- Additional Rules provide supplementary terminology, classification,
+  inclusion and exclusion context. They are not a mandatory gate and their
+  absence does not prevent extraction.
+- A blank Formula field, or a placeholder such as "-" or "N/A", means that
+  no explicit formula has been supplied. Do not interpret a placeholder as
+  an arithmetic operator or as a reason to reject the metric.
+- Do not invent missing calculation dependencies or silently change the
+  template definition.
 
-    prior_block = ""
-    if prior_values:
-        prior_block = (
-            "## Previously Extracted Values\n"
-            "These values may be used as calculation operands only when "
-            "their metric, year, entity, unit and sign match the requested "
-            "metric. Validate against the retrieved report evidence where "
-            "available.\n\n"
-            f"{prior_values}\n\n"
-        )
+The template's meaning takes precedence over superficial similarity between
+a report caption and the requested variable.
 
-    return (
-        "Recover the requested financial metric from the annual-report "
-        "evidence below.\n\n"
-        "## Requested Financial Years\n"
-        f"{year_text}\n\n"
-        "## Target Worksheet\n"
-        f"{worksheet}\n\n"
-        "## Target Metric and Template Definition\n"
-        f"{metric_info}\n\n"
-        f"{rules_block}"
-        "## Task Instructions\n"
-        "- Match the requested financial concept, not merely a similar "
-        "caption or nearby number.\n"
-        "- Use the template Formula for subtotal relationships when it "
-        "is provided; treat '-', 'N/A' and blank formula values as "
-        "unspecified.\n"
-        "- Use Additional Rules as supplementary context, never as a "
-        "mandatory extraction gate.\n"
-        "- For template subtotals, calculate from supported components "
-        "when the template definition differs from a company-reported "
-        "subtotal.\n"
-        "- Distinguish reported expense from cash paid, period expense "
-        "from expected contributions, lease expense from lease payments, "
-        "and employee headcount from average headcount/FTE.\n"
-        "- Preserve accounting signs and use consistent entity, year, "
-        "currency and units.\n"
-        "- Avoid duplicate components and double counting.\n"
-        "- Do not invent values or treat missing components as zero.\n"
-        "- Return N/A when the evidence is insufficient.\n\n"
+## 2. Identify the right financial concept
+
+Match the actual meaning of the requested metric, not merely a similar
+word or nearby amount.
+
+Pay particular attention to these distinctions:
+
+- Revenue streams versus geographic, customer, merchant or channel
+  breakdowns of an already reported revenue total.
+- Cost of goods sold versus costs incurred from financial institutions,
+  contractor/subcontractor costs and general operating expenses.
+- Contractor costs versus inventory costs and employee costs.
+- Current-period pension expense versus expected future pension
+  contributions, cash contributions paid or closing pension liabilities.
+- Workforce employee costs versus management-board remuneration.
+- Equity-settled versus cash-settled share-based compensation.
+- Lease expense recognised in the period versus lease cash payments,
+  lease-liability repayments, lease interest and right-of-use depreciation.
+- Other operating expenses versus the residual general-cost amount after
+  removing costs separately assigned to dedicated template rows.
+- Depreciation of tangible and right-of-use assets versus amortisation of
+  intangible assets and impairment charges.
+- Current income-tax expense versus cash taxes paid; deferred tax expense
+  versus current tax expense.
+- Total employee headcount versus average headcount and full-time
+  equivalents (FTE).
+- Finance income, interest income, finance expense, fair-value movements,
+  foreign-exchange results and derivative movements.
+
+Treat labels such as "cash" and "non-cash" according to the template
+Description and accounting classification. They do not automatically mean
+that the amount must be taken from the cash-flow statement.
+
+Do not use a management-board-only disclosure as a proxy for consolidated
+workforce expenses when consolidated employee-benefit totals are available.
+
+## 3. Source selection and reporting scope
+
+Use only the supplied Retrieved Financial Report Context and any
+Previously Extracted Values supplied in the user prompt.
+
+Prefer evidence in this order:
+
+1. Consolidated primary financial statements.
+2. Relevant notes to the consolidated financial statements.
+3. Other supporting consolidated disclosures.
+
+A supporting note may be the best source for a component that is aggregated
+on the face of the primary statement. Use notes to disaggregate combined
+captions when the note supports the requested classification.
+
+Do not use standalone parent-company figures when consolidated values are
+requested and consolidated information is available.
+
+Do not combine information for different entities, reporting scopes,
+currencies, units or financial periods.
+
+## 4. Directly reported metrics
+
+For an atomic metric that is directly reported:
 ```
 
 ### rag_recovery_node
