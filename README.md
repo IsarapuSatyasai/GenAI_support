@@ -642,7 +642,6 @@ from templates.creditlens_additional_rules import (
 logger = logging.getLogger(__name__)
 
 TEST_SHEET: Optional[str] = None
-MAX_MEMORY_MESSAGES = 8
 
 _CONSOLIDATED_RE = re.compile(
     r"\bconsolidated\s+(?:statement|balance\s+sheet|income|financial\s+statements?)\b",
@@ -854,17 +853,13 @@ def _is_source_text_grounded(
     if not source:
         return False
 
-    for doc in docs:
-        doc_page = _safe_int(
-            (doc.metadata or {}).get("page_number")
-        )
-        if (
-            doc_page == page_number
-            and source in _normalize(doc.page_content)
-        ):
-            return True
-
-    return False
+    page_chunks = [
+        _normalize(doc.page_content)
+        for doc in docs
+        if _safe_int((doc.metadata or {}).get("page_number")) == page_number
+    ]
+    combined_page_text = " ".join(page_chunks)
+    return bool(page_chunks and source in combined_page_text)
 
 
 def _apply_match(
@@ -980,35 +975,29 @@ def _remember_metric(
 ) -> None:
     """Store accepted metric results for later metric calls in this run."""
 
-    worksheet = metric.get("worksheet")
-    variable = metric.get("variable")
-    remembered = []
+    allocations = []
+    for year, items in answers_by_year.items():
+        for item in items:
+            if item.get("answer") == "N/A":
+                continue
+            allocations.append({
+                "year": year,
+                "worksheet": item.get("worksheet"),
+                "variable": item.get("variable"),
+                "answer": item.get("answer"),
+                "source_fields": item.get("source_fields") or [],
+                "page_number": item.get("page_number"),
+            })
 
-    for year in years:
-        for item in answers_by_year.get(year, []):
-            if (
-                _normalize(item.get("worksheet")) == _normalize(worksheet)
-                and _normalize(item.get("variable")) == _normalize(variable)
-                and item.get("answer") != "N/A"
-            ):
-                remembered.append({
-                    "year": year,
-                    "answer": item.get("answer"),
-                    "source_fields": item.get("source_fields") or [],
-                    "page_number": item.get("page_number"),
-                })
-
+    # Keep one compact, up-to-date memory summary instead of an unbounded
+    # sequence of individual messages.
+    memory.clear()
     memory.add_message(
-        HumanMessage(
-            content=f"Metric processed: {worksheet} / {variable}"
-        )
+        HumanMessage(content="Previously accepted metric allocations.")
     )
     memory.add_message(
         AIMessage(
-            content=json.dumps(
-                remembered or [{"result": "No supported value found"}],
-                ensure_ascii=False,
-            )
+            content=json.dumps(allocations, ensure_ascii=False)
         )
     )
 
@@ -1158,7 +1147,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
                 formula=metric.get("formula"),
             )
 
-            memory_messages = memory.messages[-MAX_MEMORY_MESSAGES:]
+            memory_messages = memory.messages
             messages = [
                 SystemMessage(content=RAG_RECOVERY_SYSTEM_PROMPT),
                 *memory_messages,
@@ -1251,7 +1240,7 @@ The current user_prompt.py does not need to be called by this node. The recovery
 - The answer year must match one of the requested years.
 - Unsupported answers remain N/A.
 - Previously accepted values and source lines are held in InMemoryChatMessageHistory and passed into subsequent metric calls.
-- Only the most recent eight history messages are supplied to each call to keep the prompt bounded.
+- The memory is refreshed as one compact summary of all accepted metric allocations after each metric, so older allocations are not dropped.
 - Formula-driven rows remain N/A with their template formula preserved.
 - No Income Statement subtotal, residual, or reconciliation is calculated in this node. The downstream calculation engine remains responsible for formula rows.
 
