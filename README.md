@@ -1,6 +1,9 @@
 ### rag_recovery_prompt
 ```python
 
+from typing import Any, Dict, List, Optional
+
+
 RAG_RECOVERY_SYSTEM_PROMPT = """You are a senior financial analyst specializing in extracting financial and business information from annual reports and mapping it into predefined spreading templates.
 
 Your task is to recover missing or incorrect template metrics using the supplied annual report evidence.
@@ -97,6 +100,17 @@ Your task is to recover missing or incorrect template metrics using the supplied
     Ensure the answer and source references are consistent
     with the retrieved evidence.
 
+13. Batch Processing:
+    A request may contain multiple metrics. Evaluate each metric
+    independently and return one answer object per metric and
+    fiscal year.
+
+14. Subtotal Metrics:
+    When the Description is empty, treat the metric as a subtotal.
+    Identify its supporting components and evidence without
+    calculating the value. The calculation will be handled
+    separately.
+
 ## Final Validation
 
 Before returning an answer, verify that:
@@ -118,8 +132,9 @@ def build_rag_recovery_user_prompt(
     additional_rules: str = "",
     already_extracted: str = "",
     previous_answer: str = "",
+    metrics: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
-    """Build a template-driven recovery prompt for one metric."""
+    """Build a template-driven recovery prompt for one or more metrics."""
 
     valid_years = [year for year in years if year is not None]
 
@@ -130,20 +145,32 @@ def build_rag_recovery_user_prompt(
         else "Extract the most recent fiscal period available."
     )
 
-    metric_block = f"""
-TEMPLATE METRIC SPECIFICATION
+    if metrics is None:
+        metrics = [{
+            "variable": variable,
+            "description": description,
+            "additional_rules": additional_rules,
+            "worksheet": worksheet,
+        }]
 
-Worksheet: {worksheet or "Not specified"}
+    metric_blocks = []
 
-Variable: {variable}
+    for index, metric in enumerate(metrics, start=1):
+        metric_blocks.append(
+            f"""
+TEMPLATE METRIC {index}
 
-Description: {description or "Not provided"}
+Worksheet: {metric.get("worksheet") or worksheet or "Not specified"}
 
-Additional Rules: {additional_rules or "None provided"}
+Variable: {metric.get("variable", "")}
 
-Evaluate all three attributes together. The Description defines
-the metric's meaning and Additional Rules govern its extraction.
+Description: {metric.get("description") or "Not provided"}
+
+Additional Rules: {metric.get("additional_rules") or "None provided"}
 """
+        )
+
+    metric_block = "\n".join(metric_blocks)
 
     extracted_block = (
         f"\nALREADY EXTRACTED METRICS\n{already_extracted}\n"
@@ -159,15 +186,16 @@ the metric's meaning and Additional Rules govern its extraction.
 
     return (
         f"{year_block}\n"
+        f"TEMPLATE METRIC SPECIFICATION\n"
         f"{metric_block}"
         f"{extracted_block}"
         f"{previous_block}\n"
         "RECOVERY TASK\n"
-        "Re-examine the annual report evidence for this metric. "
-        "Search for relevant labels, synonyms, notes, schedules, "
-        "and comparative-year columns.\n\n"
+        "Re-examine the annual report evidence for the requested "
+        "metrics. Search for relevant labels, synonyms, notes, "
+        "schedules, and comparative-year columns.\n\n"
         "EXTRACTION REQUIREMENTS\n"
-        "1. Follow the complete template metric specification.\n"
+        "1. Follow the complete template metric specifications.\n"
         "2. Use the correct reporting entity and scope.\n"
         "3. Match each requested fiscal year exactly.\n"
         "4. Preserve the reported currency, units, and scale.\n"
@@ -182,6 +210,7 @@ the metric's meaning and Additional Rules govern its extraction.
         "11. Never fabricate or estimate unsupported figures.\n\n"
         f"RETRIEVED ANNUAL REPORT CONTEXT\n{context}"
     )
+
 ```
 
 ### rag_recovery_node
@@ -217,10 +246,11 @@ from prompts.rag_recovery_prompt import (
     build_rag_recovery_user_prompt,
 )
 
+
 logger = logging.getLogger(__name__)
 
 TEST_WORKSHEET = "Income_Statement"
-# TEST_WORKSHEET = None
+BATCH_SIZE = 4
 
 CONSOLIDATED_RE = re.compile(
     r"\bconsolidated\s+(?:statement|balance\s+sheet|income|"
@@ -236,14 +266,17 @@ COMPANY_RE = re.compile(
     re.IGNORECASE,
 )
 
+
 def _filter_test_worksheet(metrics):
     if not TEST_WORKSHEET:
         return metrics
 
     return [
         metric for metric in metrics
-        if _normalize(metric.get("worksheet", "")) == _normalize(TEST_WORKSHEET)
+        if _normalize(metric.get("worksheet", ""))
+        == _normalize(TEST_WORKSHEET)
     ]
+
 
 def _safe_int(value: Any, default: int = 0) -> int:
     try:
@@ -331,7 +364,8 @@ def _primary_statement_docs(
         ]
 
         page_number = _safe_int(
-            page.get("page_number", page.get("page")), -1
+            page.get("page_number", page.get("page")),
+            -1,
         )
 
         if (
@@ -385,7 +419,8 @@ def _build_inmemory_index(
 
         metadata = {
             "page_number": _safe_int(
-                page.get("page_number", page.get("page")), -1
+                page.get("page_number", page.get("page")),
+                -1,
             ),
             "is_company": False,
             "categories": ",".join(page.get("categories") or []),
@@ -491,7 +526,7 @@ def _format_already_extracted(
         entries = []
 
         for item in items:
-            if item.get("worksheet") != worksheet:
+            if _normalize(item.get("worksheet")) != _normalize(worksheet):
                 continue
 
             answer = item.get("answer")
@@ -504,7 +539,7 @@ def _format_already_extracted(
             except (TypeError, ValueError):
                 confidence = 0.0
 
-            if confidence >= 0.85:
+            if confidence >= 0.85 and item.get("rag_extracted") == "Yes":
                 entries.append(
                     f"{item['variable']}={answer}"
                 )
@@ -575,8 +610,10 @@ def _apply_match(
         return
 
     if (
-        _normalize(getattr(match, "variable", "")) != _normalize(variable)
-        or _normalize(getattr(match, "worksheet", "")) != _normalize(worksheet)
+        _normalize(getattr(match, "variable", ""))
+        != _normalize(variable)
+        or _normalize(getattr(match, "worksheet", ""))
+        != _normalize(worksheet)
     ):
         return
 
@@ -597,7 +634,8 @@ def _apply_match(
     ).strip()
 
     page_number = _safe_int(
-        getattr(match, "page_number", -1), -1
+        getattr(match, "page_number", -1),
+        -1,
     )
 
     if not source_fields or not source_text or page_number < 0:
@@ -628,7 +666,9 @@ def _apply_match(
                 "confidence": confidence,
                 "source_fields": source_fields,
                 "source_heading": getattr(
-                    match, "source_heading", None
+                    match,
+                    "source_heading",
+                    None,
                 ),
                 "source_text": source_text,
                 "page_number": page_number,
@@ -641,7 +681,8 @@ def _apply_match(
                 "retrieved_chunks": [
                     {
                         "page_number": _safe_int(
-                            doc.metadata.get("page_number"), -1
+                            doc.metadata.get("page_number"),
+                            -1,
                         ),
                         "content": doc.page_content,
                     }
@@ -651,7 +692,78 @@ def _apply_match(
             break
 
 
-def _extract_metric_pass(
+def _create_metric_context(
+    metric: Dict[str, Any],
+    retriever: Any,
+    primary_docs: List[Document],
+    settings: Any,
+    rerank_top_n: int,
+) -> tuple[str, List[Document]]:
+    variable = metric.get("variable", "")
+    worksheet = metric.get("worksheet", "")
+    description = metric.get("description", "")
+    additional_rules = metric.get("additional_rules", "")
+
+    query = _build_query(
+        variable=variable,
+        worksheet=worksheet,
+        description=description,
+        additional_rules=additional_rules,
+    )
+
+    docs = retriever.invoke(query)
+
+    if getattr(settings, "rag_rerank_enabled", True):
+        docs = _rerank(
+            docs,
+            query,
+            settings,
+            rerank_top_n,
+        )
+    else:
+        docs = docs[:rerank_top_n]
+
+    primary_pages = {
+        doc.metadata.get("page_number")
+        for doc in primary_docs
+    }
+
+    context_docs = list(primary_docs)
+    seen = {
+        (
+            doc.metadata.get("page_number"),
+            doc.page_content,
+        )
+        for doc in primary_docs
+    }
+
+    for doc in docs:
+        if _is_company_statement(doc.page_content):
+            continue
+
+        page_number = doc.metadata.get("page_number")
+
+        if page_number in primary_pages:
+            continue
+
+        key = (page_number, doc.page_content)
+
+        if key in seen:
+            continue
+
+        context_docs.append(doc)
+        seen.add(key)
+
+    context = "\n\n".join(
+        f"[Page {doc.metadata.get('page_number', '?')}]\n"
+        f"{doc.page_content}"
+        for doc in context_docs
+    )
+
+    return context, context_docs
+
+
+def _extract_metric_batches(
     *,
     metrics: List[Dict[str, Any]],
     years: List[Any],
@@ -669,88 +781,87 @@ def _extract_metric_pass(
         search_kwargs={"k": retrieve_k}
     )
 
-    for metric in metrics:
-        variable = metric.get("variable", "")
-        worksheet = metric.get("worksheet", "")
-        description = metric.get("description", "")
-        additional_rules = metric.get("additional_rules", "")
+    batches = [
+        metrics[index:index + BATCH_SIZE]
+        for index in range(0, len(metrics), BATCH_SIZE)
+    ]
 
-        query = _build_query(
-            variable=variable,
-            worksheet=worksheet,
-            description=description,
-            additional_rules=additional_rules,
-        )
+    for batch_number, batch in enumerate(batches, start=1):
+        batch_contexts = []
+        metric_context_docs = {}
 
         try:
-            docs = retriever.invoke(query)
+            for metric in batch:
+                variable = metric.get("variable", "")
 
-            if getattr(settings, "rag_rerank_enabled", True):
-                docs = _rerank(
-                    docs,
-                    query,
-                    settings,
-                    rerank_top_n,
+                context, context_docs = _create_metric_context(
+                    metric=metric,
+                    retriever=retriever,
+                    primary_docs=primary_docs,
+                    settings=settings,
+                    rerank_top_n=rerank_top_n,
                 )
-            else:
-                docs = docs[:rerank_top_n]
 
-            primary_pages = {
-                doc.metadata.get("page_number")
-                for doc in primary_docs
-            }
-
-            context_docs = list(primary_docs)
-            seen = {
-                (
-                    doc.metadata.get("page_number"),
-                    doc.page_content,
-                )
-                for doc in primary_docs
-            }
-
-            for doc in docs:
-                if _is_company_statement(doc.page_content):
+                if not context.strip():
+                    errors.append(
+                        f"No relevant context found for '{variable}'."
+                    )
                     continue
 
-                page_number = doc.metadata.get("page_number")
+                metric_context_docs[
+                    (
+                        _normalize(metric.get("variable")),
+                        _normalize(metric.get("worksheet")),
+                    )
+                ] = context_docs
 
-                if page_number in primary_pages:
-                    continue
+                batch_contexts.append(
+                    f"""
+EVIDENCE FOR METRIC: {variable}
+WORKSHEET: {metric.get("worksheet", "")}
 
-                key = (page_number, doc.page_content)
-
-                if key in seen:
-                    continue
-
-                context_docs.append(doc)
-                seen.add(key)
-
-            if not context_docs:
-                errors.append(
-                    f"No relevant context found for '{variable}'."
+{context}
+"""
                 )
+
+            if not batch_contexts:
                 continue
 
-            context = "\n\n".join(
-                f"[Page {doc.metadata.get('page_number', '?')}]\n"
-                f"{doc.page_content}"
-                for doc in context_docs
-            )
+            batch_metrics = [
+                metric for metric in batch
+                if (
+                    _normalize(metric.get("variable")),
+                    _normalize(metric.get("worksheet")),
+                ) in metric_context_docs
+            ]
 
-            already_extracted = _format_already_extracted(
-                answers_by_year,
-                worksheet,
+            combined_context = "\n\n".join(batch_contexts)
+
+            worksheets = {
+                metric.get("worksheet", "")
+                for metric in batch_metrics
+            }
+
+            already_extracted = "\n".join(
+                _format_already_extracted(
+                    answers_by_year,
+                    worksheet,
+                )
+                for worksheet in worksheets
             )
 
             prompt = build_rag_recovery_user_prompt(
-                variable=variable,
+                variable="",
                 years=years,
-                context=context,
-                worksheet=worksheet,
-                description=description,
-                additional_rules=additional_rules,
+                context=combined_context,
                 already_extracted=already_extracted,
+                metrics=batch_metrics,
+            )
+
+            logger.info(
+                "Processing RAG batch %s with %s metrics.",
+                batch_number,
+                len(batch_metrics),
             )
 
             response: MultiYearExtractionResponse = (
@@ -765,22 +876,55 @@ def _extract_metric_pass(
             errors.extend(response.errors or [])
 
             for match in response.answers or []:
+                match_key = (
+                    _normalize(getattr(match, "variable", "")),
+                    _normalize(getattr(match, "worksheet", "")),
+                )
+
+                metric = next(
+                    (
+                        item for item in batch_metrics
+                        if (
+                            _normalize(item.get("variable")),
+                            _normalize(item.get("worksheet")),
+                        ) == match_key
+                    ),
+                    None,
+                )
+
+                if metric is None:
+                    logger.warning(
+                        "Ignoring unexpected metric in batch response: %s",
+                        getattr(match, "variable", ""),
+                    )
+                    continue
+
                 _apply_match(
                     answers_by_year=answers_by_year,
                     metric=metric,
                     match=match,
                     years=years,
-                    retrieved_docs=context_docs,
+                    retrieved_docs=metric_context_docs.get(
+                        match_key,
+                        [],
+                    ),
                     source_link=source_link,
                 )
 
         except Exception as exc:
+            batch_variables = [
+                metric.get("variable", "")
+                for metric in batch
+            ]
+
             errors.append(
-                f"RAG recovery failed for '{variable}': {exc}"
+                f"RAG recovery failed for batch "
+                f"{batch_number} ({', '.join(batch_variables)}): {exc}"
             )
+
             logger.exception(
-                "RAG recovery failed for %s",
-                variable,
+                "RAG recovery failed for batch %s.",
+                batch_number,
             )
 
 
@@ -834,9 +978,46 @@ def rag_recovery(state: FinancialGraphState) -> dict:
             _safe_int(metric.get("row_id")),
         ),
     )
+
     metrics = _filter_test_worksheet(metrics)
 
     if not metrics:
+        latest = years[0]
+        answers = answers_by_year.get(latest, [])
+
+        return {
+            "original_answers": answers,
+            "answers": answers,
+            "answers_by_year": answers_by_year,
+            "years": [
+                year for year in years
+                if year is not None
+            ],
+            "errors": errors,
+            "use_rag": False,
+        }
+
+    direct_metrics = [
+        metric for metric in metrics
+        if str(metric.get("description") or "").strip()
+    ]
+
+    subtotal_metrics = [
+        metric for metric in metrics
+        if not str(metric.get("description") or "").strip()
+    ]
+
+    if subtotal_metrics:
+        logger.info(
+            "Skipping direct extraction for %s subtotal metrics: %s",
+            len(subtotal_metrics),
+            [
+                metric.get("variable")
+                for metric in subtotal_metrics
+            ],
+        )
+
+    if not direct_metrics:
         latest = years[0]
         answers = answers_by_year.get(latest, [])
 
@@ -873,10 +1054,12 @@ def rag_recovery(state: FinancialGraphState) -> dict:
             pages=selected_pages,
             embedding_model=embedding_model,
             chunk_size=_safe_int(
-                settings.rag_chunk_size, 2000
+                settings.rag_chunk_size,
+                2000,
             ),
             chunk_overlap=_safe_int(
-                settings.rag_chunk_overlap, 200
+                settings.rag_chunk_overlap,
+                200,
             ),
             page_char_limit=_safe_int(
                 getattr(settings, "rag_page_char_limit", 4000),
@@ -932,7 +1115,8 @@ def rag_recovery(state: FinancialGraphState) -> dict:
 
     retrieve_k = max(
         _safe_int(
-            settings.rag_similarity_top_k, 10
+            settings.rag_similarity_top_k,
+            10,
         )
         * max(
             _safe_int(
@@ -950,13 +1134,14 @@ def rag_recovery(state: FinancialGraphState) -> dict:
 
     rerank_top_n = max(
         _safe_int(
-            settings.rag_rerank_top_n, 8
+            settings.rag_rerank_top_n,
+            8,
         ),
         1,
     )
 
-    _extract_metric_pass(
-        metrics=metrics,
+    _extract_metric_batches(
+        metrics=direct_metrics,
         years=years,
         answers_by_year=answers_by_year,
         vectorstore=vectorstore,
@@ -984,4 +1169,5 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         "use_rag": True,
         "rag_collection_name": "in-memory-chroma",
     }
+
 ```
