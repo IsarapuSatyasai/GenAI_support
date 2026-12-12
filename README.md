@@ -1,138 +1,448 @@
 ### rag_recovery_prompt
 ```python
-"""Prompt construction for financial statement RAG recovery."""
 
-from typing import Any, Iterable
+"""Recovery prompts for template-driven financial spreading extraction."""
+
+from typing import List, Optional
 
 
-RAG_RECOVERY_SYSTEM_PROMPT = """
-You are a financial analyst specializing in financial statement extraction,
-accounting classification and financial spreading.
+RAG_RECOVERY_SYSTEM_PROMPT = """You are a senior financial spreading analyst mapping audited financial statements into CreditLens templates.
 
-Recover the requested metric from the supplied annual-report context.
-Follow the metric definition in the template and support every value with
-evidence from the retrieved report.
+## Core Extraction Rules
 
-## 1. Template interpretation
+1. Consolidated Figures Only:
+   Extract strictly from Consolidated Financial Statements and their
+   accompanying Notes. Never use standalone parent/company-only statements
+   when consolidated statements exist.
 
-Use the requested worksheet, variable name, Description, Formula,
-Additional Rules and Remarks together.
+2. Exact Units and Period Alignment:
+   Preserve the exact scale and units printed in the report.
+   Match each figure strictly to the requested fiscal year.
+   Never shift comparative-year figures into the current-year column.
 
-Apply these principles:
+3. Sign Conventions:
+   - Revenue, gains, interest received, financial income, asset balances,
+     equity balances, liability balances (unless contra-accounts), and
+     headcount are positive.
+   - Costs, COGS, operating expenses, salaries, employee benefits,
+     share-based compensation, lease expenses, depreciation, amortisation,
+     impairments, interest paid, tax expense, losses, and contra-account
+     balances must be negative and represented in parentheses.
+   - Example: (12,345).
 
-- The Variable and Description identify the financial concept.
-- Formula defines the template's calculation relationship when one is
-  provided. For subtotal metrics, follow that template calculation rather
-  than substituting a company-specific subtotal with a different definition.
-- Additional Rules provide supplementary terminology, classification,
-  inclusion and exclusion context. They are not a mandatory gate and their
-  absence does not prevent extraction.
-- A blank Formula field, or a placeholder such as "-" or "N/A", means that
-  no explicit formula has been supplied. Do not interpret a placeholder as
-  an arithmetic operator or as a reason to reject the metric.
-- Do not invent missing calculation dependencies or silently change the
-  template definition.
+4. No Duplicate Double-Counting:
+   Never reuse the same reported amount across multiple distinct template
+   variables unless a rule explicitly defines a residual allocation.
 
-The template's meaning takes precedence over superficial similarity between
-a report caption and the requested variable.
+5. Strict Grounding and Nulls:
+   Only extract values explicitly supported by the supplied report context.
+   If a line item is absent, ambiguous, zero, or not applicable, return
+   "N/A" unless the report explicitly presents a dash for that year.
+   Never fabricate or guess numbers.
 
-## 2. Identify the right financial concept
+6. Mandatory Source Tracking:
+   - Format every source_fields entry as:
+     "<Exact Report Line Name> – <Printed Value>".
+   - Populate source_text with the exact supporting report line(s),
+     including the relevant numbers.
+   - Provide the source PDF page number.
+   - Do not invent page numbers or source references.
 
-Match the actual meaning of the requested metric, not merely a similar
-word or nearby amount.
+7. Prefer N/A Over Weak Matches:
+   Extract a metric only when the evidence directly supports its accounting
+   meaning. Do not map narrative commentary, tangential disclosures,
+   or unrelated figures merely to fill a blank row.
 
-Pay particular attention to these distinctions:
+8. Comparative-Year Validation:
+   Check the requested year against the column heading in the source.
+   Do not confuse current-year and prior-year values.
 
-- Revenue streams versus geographic, customer, merchant or channel
-  breakdowns of an already reported revenue total.
-- Cost of goods sold versus costs incurred from financial institutions,
-  contractor/subcontractor costs and general operating expenses.
-- Contractor costs versus inventory costs and employee costs.
-- Current-period pension expense versus expected future pension
-  contributions, cash contributions paid or closing pension liabilities.
-- Workforce employee costs versus management-board remuneration.
-- Equity-settled versus cash-settled share-based compensation.
-- Lease expense recognised in the period versus lease cash payments,
-  lease-liability repayments, lease interest and right-of-use depreciation.
-- Other operating expenses versus the residual general-cost amount after
-  removing costs separately assigned to dedicated template rows.
-- Depreciation of tangible and right-of-use assets versus amortisation of
-  intangible assets and impairment charges.
-- Current income-tax expense versus cash taxes paid; deferred tax expense
-  versus current tax expense.
-- Total employee headcount versus average headcount and full-time
-  equivalents (FTE).
-- Finance income, interest income, finance expense, fair-value movements,
-  foreign-exchange results and derivative movements.
+9. Formula-Driven Rows:
+   If the template provides a formula, do not independently extract a
+   substitute amount. Leave the value as "N/A" for calculation downstream.
 
-Treat labels such as "cash" and "non-cash" according to the template
-Description and accounting classification. They do not automatically mean
-that the amount must be taken from the cash-flow statement.
+10. Evidence Validation:
+    The selected value must be present in the retrieved context.
+    The source_text must support both the selected amount and its
+    classification as the requested metric.
+"""
 
-Do not use a management-board-only disclosure as a proxy for consolidated
-workforce expenses when consolidated employee-benefit totals are available.
 
-## 3. Source selection and reporting scope
+INCOME_STATEMENT_RULES = """## Worksheet-Specific Rules: Income_Statement
 
-Use only the supplied Retrieved Financial Report Context and any
-Previously Extracted Values supplied in the user prompt.
+Apply these generalized CreditLens mapping rules when extracting
+Income_Statement metrics from any annual report:
 
-Prefer evidence in this order:
+1. Net Sales 1, 2, 3:
+   Map primary operating revenue (e.g., Revenue, Net sales, Turnover,
+   Non-interest revenue) to Net Sales 1.
+   Map secondary distinct revenue streams only if reported separately
+   on the face of the Income Statement. Otherwise leave Net Sales 2
+   and Net Sales 3 as "N/A".
 
-1. Consolidated primary financial statements.
-2. Relevant notes to the consolidated financial statements.
-3. Other supporting consolidated disclosures.
+2. Cost of Goods Sold 1, 2, 3:
+   - Map direct product/service cost of sales to Cost of Goods Sold 1.
+   - Map secondary direct transaction/processing costs to Cost of Goods
+     Sold 2.
+   - Leave Cost of Goods Sold 3 as "N/A" unless a third distinct direct
+     COGS line exists.
+   All costs must be negative.
 
-A supporting note may be the best source for a component that is aggregated
-on the face of the primary statement. Use notes to disaggregate combined
-captions when the note supports the requested classification.
+3. 3rd Party Svc's (Sub-Contr Work):
+   Extract external contractor, freelancer, or subcontracted service
+   expenses from the operating expense footnote as a negative expense.
 
-Do not use standalone parent-company figures when consolidated values are
-requested and consolidated information is available.
+4. Other Income:
+   Extract operating non-core income reported on the Income Statement.
 
-Do not combine information for different entities, reporting scopes,
-currencies, units or financial periods.
+5. Salaries:
+   Extract base Salaries and wages from the employee benefits footnote.
+   Do not use a broader employee cost line if it includes costs mapped
+   separately to other template rows.
 
-## 4. Directly reported metrics
+6. Pension Costs & Empl Benefit - cash:
+   Extract employer pension expenses and post-employment benefit costs
+   as negative expenses.
 
-For an atomic metric that is directly reported:
+7. Share Options & Assoc Costs - non-cash:
+   Extract equity-settled share-based compensation as a negative expense,
+   even when sourced from a Cash Flow Statement where non-cash add-backs
+   appear positive.
+
+8. Other Labour Costs:
+   Combine remaining employee benefit expenses not already captured in
+   Salaries, Pension Costs, or Share Options.
+   Include social security costs and other statutory/payroll staff costs.
+   Do not use a combined social security and pension line when pension
+   costs are separately disclosed.
+
+9. Operating Lease payments:
+   Extract short-term and low-value lease expenses or operating lease
+   rental expenses expensed in operating expenses.
+
+10. General Costs:
+    Compute as the residual Total other operating expenses after deducting
+    line items already extracted separately into:
+    - 3rd Party Svc's (Sub-Contr Work)
+    - Operating Lease payments
+
+    List the total and each deducted component in source_fields.
+
+11. Operational Provisions - cash & non-cash:
+    Leave as "N/A" unless a standalone operating provision charge is
+    reported outside Other operating expenses.
+    Do not extract IFRS 9 trade receivable ECL allowance movements when
+    already embedded in Other operating expenses.
+
+12. Depreciation and Amortization:
+    - Depreciation: Sum depreciation of property, plant and equipment
+      and depreciation of right-of-use assets.
+    - Amortization: Extract amortization of intangible assets.
+    Both must be negative expenses.
+
+13. Interest Received and Interest Paid:
+    - Interest Received - cash: Extract interest income received as
+      a positive figure.
+    - Interest Paid - cash: Extract interest expense paid as a
+      negative figure.
+    - Leave non-cash interest rows as "N/A" when finance income and
+      finance expense are already represented in another mapped row.
+
+14. Income from Other Finan Assets - cash:
+    Extract from the Income Statement face by netting total Finance income
+    against total Finance expense.
+    Do not deduct Interest Received - cash from Finance income.
+
+15. Income from Other Finan Assets - non-cash:
+    Extract non-cash fair value re-measurement gains or losses on
+    financial instruments at fair value through profit or loss.
+    Do not extract a net Other financial results line if it mixes
+    FVPL with foreign exchange or derivative losses mapped elsewhere.
+
+16. Income Tax - cash and Income Tax - non-cash:
+    - Income Tax - cash: Extract current income tax expense.
+    - Income Tax - non-cash: Extract deferred income tax expense.
+    Both must be negative.
+    Do not use combined face-level income taxes as current tax expense.
+
+17. Forex Gains vs. Forex Losses:
+    Check the Finance / Other Financial Results footnote for net foreign
+    exchange gains or losses.
+    If the net figure is a gain, populate Forex Gains and leave Forex
+    Losses as "N/A".
+    If the net figure is a loss, populate Forex Losses and leave Forex
+    Gains as "N/A".
+
+18. Extraordinary Losses - cash / non-cash:
+    Extract explicitly disclosed non-operating one-off losses, such as
+    fair value re-measurement of derivative liabilities, as negative figures.
+
+19. Number of Employees:
+    Extract year-end closing headcount.
+    Never use average number of employees or FTE when closing headcount
+    is available.
+
+20. Capitalized Subtotals:
+    Leave the following rows as "N/A" because they are calculated
+    deterministically from extracted line items:
+    GROSS INCOME, Sustainable EBITDA, EBITDA, EBIT, EBT,
+    NET INCOME BEFORE EXTRAORDINARIES, NET INCOME,
+    DIVIDENDS AND ADJUSTMENTS.
+
+21. Dividends and Adjustments:
+    Leave dividend and retained earnings adjustment rows as "N/A"
+    unless distributions or profit appropriations are explicitly
+    presented on the Income Statement itself.
+    Do not pull equity movement lines from the Statement of Changes
+    in Equity into the Income Statement.
+"""
+
+
+BALANCE_SHEET_RULES = """## Worksheet-Specific Rules: Balance Sheet Tabs
+
+Apply these rules across Fixed_and_NonCurrent_Assets, Current_Assets,
+Net_Worth, Other_Risk_Bearing_Capital, Provisions,
+Long_Term_Liabilities, and Current_Liabilities:
+
+1. Extract year-end balances from the Consolidated Statement of Financial
+   Position and supporting notes.
+
+2. Gross vs. Accumulated D&A / Carrying Value:
+   - When gross cost is requested, extract gross carrying cost from the
+     asset movement schedule if available.
+   - Otherwise extract net carrying amount into the appropriate net line.
+   - Leave gross and accumulated lines as "N/A" if not separately reported.
+   - Accumulated depreciation and amortisation must be negative.
+
+3. Right-of-Use Assets and Lease Liabilities:
+   - Map Right-of-use assets to the appropriate non-current asset row.
+   - Split lease liabilities strictly between non-current and current
+     liability rows.
+
+4. Receivables and Cash:
+   - Map trade receivables to Accounts Receivable Trade or Other Receivables
+     according to the footnote breakdown.
+   - Map Cash and cash equivalents to the relevant cash row.
+   - Exclude restricted cash when reported separately.
+
+5. Equity:
+   - Issued/share capital to Share Capital.
+   - Share premium to Share Premium.
+   - Retained earnings to Cum Retained Earnings.
+   - Profit for the year to Undistributed Profits when separately presented.
+   - Treasury shares to Treasury Stock (-) as a negative figure.
+
+6. Provisions and Deferred Taxes:
+   - Map non-current deferred tax liabilities to Deferred Taxes Liability.
+   - Map employee and other provisions to the appropriate provisions rows.
+
+7. Capitalized Subtotals:
+   Leave capitalized Balance Sheet subtotal rows as "N/A" unless directly
+   matched to an unambiguous reported subtotal without double-counting.
+"""
+
+
+OFF_BALANCE_SHEET_RULES = """## Worksheet-Specific Rules: Off_Balance_Sheet_Liabilities
+
+1. Extract off-balance-sheet commitments and contingencies strictly from
+   the Commitments and Contingencies / Leases footnotes:
+   - OW Operational Leases: Undiscounted future minimum lease payments
+     for short-term, low-value, or non-cancellable leases not recognized
+     on the Balance Sheet.
+   - OW Third Party Guarantee Obligations: Bank guarantees, parent
+     guarantees, or letters of credit issued on behalf of third parties.
+   - OW Committed Capital Expenditure: Capital commitments contracted
+     for property, plant, equipment, or intangibles at year-end.
+   - OW Other Contingent Liabilities: Legal claims, tax contingencies,
+     or other unprovided contingent liabilities with disclosed exposure.
+
+2. Leave rows as "N/A" if no quantitative exposure is disclosed.
+"""
+
+
+METADATA_RULES = """## Worksheet-Specific Rules: report_metadata
+
+Extract report-level metadata from the title page, Consolidated Financial
+Statements headers, and Independent Auditor's Report:
+
+- company_name: Full legal name of the reporting entity.
+- Amounts printed in: Reporting currency and scale unit.
+- Statement Date: Fiscal period end date.
+- Months Covered: Number of months in the reporting period.
+- Audit Mthd: Audit opinion type.
+- Accountant: Name of the external audit firm.
+- Accounting Standard: Basis of preparation.
+- Stmt Type: Consolidation scope.
+"""
+
+
+WORKSHEET_RULES_MAP = {
+    "Income_Statement": INCOME_STATEMENT_RULES,
+    "Fixed_and_NonCurrent_Assets": BALANCE_SHEET_RULES,
+    "Current_Assets": BALANCE_SHEET_RULES,
+    "Net_Worth": BALANCE_SHEET_RULES,
+    "Other_Risk_Bearing_Capital": BALANCE_SHEET_RULES,
+    "Provisions": BALANCE_SHEET_RULES,
+    "Long_Term_Liabilities": BALANCE_SHEET_RULES,
+    "Current_Liabilities": BALANCE_SHEET_RULES,
+    "Off_Balance_Sheet_Liabilities": OFF_BALANCE_SHEET_RULES,
+    "report_metadata": METADATA_RULES,
+}
+
+
+def get_worksheet_rules(worksheet: str) -> str:
+    """Return worksheet-specific extraction rules."""
+    return WORKSHEET_RULES_MAP.get(worksheet, "")
+
+
+def build_rag_recovery_user_prompt(
+    user_prompt: str,
+    years: List[Optional[int]],
+    context: str,
+    worksheet: str = "",
+    already_extracted: str = "",
+    description: str = "",
+    additional_rules: str = "",
+    formula: str = "",
+    priority: Optional[str] = None,
+    previous_answer: str = "",
+) -> str:
+    """Build a focused recovery prompt for a single template metric."""
+
+    valid_years = [year for year in years if year is not None]
+
+    if valid_years:
+        year_block = (
+            f"Target fiscal years: {valid_years}. "
+            "Return one answer object per requested year."
+        )
+    else:
+        year_block = "Extract the most recent fiscal period available."
+
+    rules_block = get_worksheet_rules(worksheet)
+
+    metric_details = [f"Variable: {user_prompt}"]
+
+    if description:
+        metric_details.append(f"Description: {description}")
+
+    if additional_rules:
+        metric_details.append(
+            f"Template-specific additional rules: {additional_rules}"
+        )
+
+    if formula:
+        metric_details.append(
+            f"Template formula: {formula}. This is a calculated row; "
+            "do not extract a substitute value from the report."
+        )
+
+    if priority is not None:
+        metric_details.append(f"Extraction priority: {priority}")
+
+    extracted_block = (
+        f"Already extracted lines in {worksheet}:\n"
+        f"{already_extracted}\n\n"
+        "Do not allocate these amounts to another metric unless the "
+        "template rules explicitly require it.\n\n"
+        if already_extracted else ""
+    )
+
+    previous_block = (
+        f"Previous extraction to verify, not to trust: {previous_answer}\n"
+        "Reassess it against the retrieved evidence. Keep it only if the "
+        "source directly supports the value.\n\n"
+        if previous_answer else ""
+    )
+
+    return (
+        f"{year_block}\n\n"
+        f"{rules_block}\n\n"
+        "RECOVERY TASK\n"
+        "Re-examine the evidence for this one template metric. Do not "
+        "simply repeat the previous answer. Search for alternate report "
+        "labels, synonyms, note disclosures, and relevant comparative-year "
+        "columns.\n\n"
+        "METRIC DEFINITION\n"
+        + "\n".join(metric_details)
+        + "\n\n"
+        + extracted_block
+        + previous_block
+        + "EVIDENCE AND MAPPING REQUIREMENTS\n"
+        "1. Use consolidated statements and consolidated notes only "
+        "when available.\n"
+        "2. Match the requested fiscal year exactly. Do not confuse "
+        "current and comparative-year columns.\n"
+        "3. Apply the metric Description and Additional rules before "
+        "considering a label match. A similar label is not sufficient "
+        "if its accounting meaning differs.\n"
+        "4. Preserve the report's currency, unit, and scale. Do not "
+        "convert thousands or millions.\n"
+        "5. Follow the sign convention in the recovery system prompt.\n"
+        "6. Do not double count amounts already allocated to another "
+        "metric. Calculate a residual only when the template rules "
+        "explicitly define its components.\n"
+        "7. Return N/A when evidence is absent, ambiguous, narrative-only, "
+        "or does not satisfy the metric definition.\n"
+        "8. Provide the exact report line label, printed value, verbatim "
+        "supporting text, and source PDF page number.\n"
+        "9. If multiple candidate values exist, distinguish them using "
+        "their accounting meaning and fiscal-year column.\n"
+        "10. The selected value must be directly supported by the "
+        "retrieved context. Do not infer missing figures from unrelated "
+        "totals.\n\n"
+        f"Retrieved financial report context:\n{context}"
+    )
+
 ```
 
 ### rag_recovery_node
 ```python
 
+from typing import Any, Dict, List, Optional, Set, Tuple
+from functools import lru_cache
+from uuid import uuid4
 import logging
 import math
 import os
 import re
 import unicodedata
-from typing import Any, Dict, List, Optional, Tuple
-from uuid import uuid4
 
 from langchain_community.vectorstores import Chroma
 from langchain_core.documents import Document
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import AzureOpenAIEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from sentence_transformers import CrossEncoder
 
 from config import get_settings
 from custom_lcel_components.llm import create_llm
 from graph.graph_state import FinancialGraphState
 from models import MultiYearExtractionResponse
-from nodes.answer_questions import build_hyperlink, detect_years
+from nodes.answer_questions import (
+    build_hyperlink,
+    detect_years,
+    normalize_answer_sign,
+)
 from prompts.rag_recovery_prompt import (
     RAG_RECOVERY_SYSTEM_PROMPT,
     build_rag_recovery_user_prompt,
 )
 from prompts.user_prompt import get_user_prompt
 
-TEST_WORKSHEET = "Income_Statement"
-
 logger = logging.getLogger(__name__)
 
-YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+TEST_SHEET = "Income_Statement"
 
-COMPANY_STATEMENT_RE = re.compile(
+YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+NUMBER_RE = re.compile(
+    r"(?<![\w])(?:\(|)?\d{1,3}(?:[.,\s]\d{3})*(?:[.,]\d+)?(?:\)|)?"
+)
+CONSOLIDATED_RE = re.compile(
+    r"\bconsolidated\s+(?:statement|balance\s+sheet|income|financial\s+statements?)\b",
+    re.IGNORECASE,
+)
+COMPANY_RE = re.compile(
     r"\bcompany\s+statement\s+of\b|"
     r"\bcompany\s+financial\s+statements?\b|"
     r"\bnotes\s+to\s+the\s+company\s+financial\b|"
@@ -140,40 +450,82 @@ COMPANY_STATEMENT_RE = re.compile(
     re.IGNORECASE,
 )
 
-CONSOLIDATED_RE = re.compile(
-    r"\bconsolidated\s+(?:statement|balance\s+sheet|income|"
-    r"financial\s+statements?)\b",
-    re.IGNORECASE,
-)
-
 WORKSHEET_HINTS = {
-    "income_statement": ("income", "profit", "comprehensive income"),
-    "fixed_and_noncurrent_assets": ("financial position", "balance sheet"),
-    "current_assets": ("financial position", "balance sheet"),
-    "net_worth": ("financial position", "balance sheet", "equity"),
-    "other_risk_bearing_capital": ("financial position", "balance sheet"),
-    "provisions": ("financial position", "balance sheet"),
-    "long_term_liabilities": ("financial position", "balance sheet"),
-    "current_liabilities": ("financial position", "balance sheet"),
+    "Income_Statement": ("income", "profit", "comprehensive income"),
+    "Fixed_and_NonCurrent_Assets": ("financial position", "balance sheet"),
+    "Current_Assets": ("financial position", "balance sheet"),
+    "Net_Worth": ("financial position", "balance sheet", "changes in equity"),
+    "Other_Risk_Bearing_Capital": ("financial position", "balance sheet"),
+    "Provisions": ("financial position", "balance sheet"),
+    "Long_Term_Liabilities": ("financial position", "balance sheet"),
+    "Current_Liabilities": ("financial position", "balance sheet"),
+    "Off_Balance_Sheet_Liabilities": (),
+    "report_metadata": (),
 }
 
 QUERY_EXPANSIONS = {
     "3rd party svc's (sub-contr work)": (
-        "contractor costs subcontracted third-party operating expenses"
+        "Contractor costs subcontracted third-party other operating expenses"
     ),
     "pension costs & empl benefit - cash": (
-        "pension costs employee benefits defined contribution"
+        "Pension costs defined contribution plans employee benefits"
     ),
     "other labour costs": (
-        "social security costs employee compensation"
+        "Social security costs employee benefits share-based compensation"
     ),
-    "general costs": "other operating expenses operating costs",
-    "income tax - cash": "income tax paid cash taxes",
-    "income tax - non-cash": "deferred income tax expense",
-    "forex losses": "foreign exchange losses currency translation",
-    "forex gains": "foreign exchange gains currency translation",
-    "number of employees": "employee headcount average employees workforce",
+    "general costs": (
+        "Other operating expenses contractor costs housing IT marketing"
+    ),
+    "income from other finan assets - cash": (
+        "Finance income finance expense central banks"
+    ),
+    "income tax - cash": "Current income tax expense",
+    "income tax - non-cash": "Deferred income tax expense",
+    "forex losses": "Net foreign exchange gains losses",
+    "forex gains": "Net foreign exchange gains losses",
+    "number of employees": "Total number of employees headcount",
 }
+
+EXPENSE_VARIABLES = {
+    "cost of goods sold 1",
+    "cost of goods sold 2",
+    "cost of goods sold 3",
+    "3rd party svc's (sub-contr work)",
+    "salaries",
+    "pension costs & empl benefit - cash",
+    "pension costs & empl benefit - non-cash",
+    "share options & assoc costs - non-cash",
+    "other labour costs",
+    "operating lease payments",
+    "operational provisions - cash",
+    "operational provisions - non-cash",
+    "general costs",
+    "non-recurring operational exp - cash",
+    "non-recurring operational exp - non-cash",
+    "book losses on disposal",
+    "depreciation",
+    "impairment charges on intangibles",
+    "impairment charges on tang fixed assets",
+    "impairment charges on financial assets",
+    "amortization",
+    "amortisation",
+    "interest paid - cash",
+    "interest paid - non-cash",
+    "income tax - cash",
+    "income tax - non-cash",
+    "other taxes",
+    "extraordinary losses - cash",
+    "extraordinary losses - non-cash",
+    "forex losses",
+}
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        number = float(value)
+        return default if not math.isfinite(number) else int(number)
+    except (TypeError, ValueError):
+        return default
 
 
 def _normalize(value: Any) -> str:
@@ -182,246 +534,44 @@ def _normalize(value: Any) -> str:
     ).casefold()
 
 
-def _safe_int(value: Any, default: int = -1) -> int:
-    try:
-        number = float(value)
-        return int(number) if math.isfinite(number) else default
-    except (TypeError, ValueError):
-        return default
-
-
-def _page_number(page: Dict[str, Any]) -> int:
-    value = page.get("page_number")
-    if value is None:
-        value = page.get("page")
-    return _safe_int(value, -1)
-
-
-def _page_text(page: Dict[str, Any]) -> str:
-    return str(
-        page.get("text")
-        or page.get("content")
-        or page.get("page_content")
-        or ""
-    )
-
-
-def _metric_key(metric: Dict[str, Any]) -> Tuple[str, str]:
-    return (
-        _normalize(metric.get("worksheet")),
-        _normalize(metric.get("variable")),
-    )
-
-
-def _metric_additional_rules(metric: Dict[str, Any]) -> str:
-    """Read optional supplementary metric context from the template."""
-
-    aliases = {
-        "additional rules",
-        "additional rule",
-        "additional_rules",
-        "additionalrules",
-    }
-
-    for key, value in metric.items():
-        if _normalize(key).replace("_", " ") not in aliases:
-            continue
-
-        if value is None:
-            return ""
-
-        if isinstance(value, list):
-            return "\n".join(
-                str(rule).strip()
-                for rule in value
-                if str(rule).strip()
-            )
-
-        return str(value).strip()
-
-    return ""
-
-
-def _resolve_year(value: Any, years: List[Any]) -> Any:
-    """Resolve a returned year without accepting explicit mismatches."""
-
-    if value is None or str(value).strip() == "":
-        return years[0] if len(years) == 1 else None
-
-    for year in years:
-        if str(year).strip() == str(value).strip():
-            return year
-
-    match = YEAR_RE.search(str(value))
-
-    if match:
-        candidate = int(match.group())
-
-        for year in years:
-            if _safe_int(year) == candidate:
-                return year
-
-    return None
-
-
 def _is_company_statement(text: str) -> bool:
     head = (text or "")[:1500]
+    return bool(
+        COMPANY_RE.search(head)
+        and not CONSOLIDATED_RE.search(head)
+    )
 
-    if not COMPANY_STATEMENT_RE.search(head):
-        return False
 
-    return not bool(CONSOLIDATED_RE.search(head))
-
-
-def _filter_pages(
+def _filter_consolidated_pages(
     pages: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """Remove standalone parent-company statement pages."""
-
-    return [
-        page for page in pages
-        if not _is_company_statement(_page_text(page))
-    ]
-
-
-def _build_index(
-    pages: List[Dict[str, Any]],
-    embedding_model: AzureOpenAIEmbeddings,
-    chunk_size: int,
-    chunk_overlap: int,
-) -> Optional[Chroma]:
-    """Build one reusable in-memory vector index."""
-
-    splitter = RecursiveCharacterTextSplitter(
-        chunk_size=chunk_size,
-        chunk_overlap=chunk_overlap,
-        separators=["\n\n", "\n", ". ", " ", ""],
-    )
-
-    documents = []
+    filtered = []
+    in_company_section = False
 
     for page in pages:
-        text = _page_text(page).strip()
+        text = (
+            page.get("text")
+            or page.get("content")
+            or page.get("page_content")
+            or ""
+        )
+        head = text[:1500]
 
-        if not text or _is_company_statement(text):
+        if re.search(
+            r"\bcompany financial statements?\b|"
+            r"\bcompany statement of\b|"
+            r"\bparent company financial statements?\b",
+            head,
+            re.IGNORECASE,
+        ) and not CONSOLIDATED_RE.search(head):
+            in_company_section = True
+
+        if in_company_section or _is_company_statement(text):
             continue
 
-        metadata = {
-            "page_number": _page_number(page),
-            "categories": str(page.get("categories") or ""),
-        }
+        filtered.append(page)
 
-        page_docs = splitter.create_documents(
-            [text],
-            metadatas=[metadata],
-        )
-        documents.extend(page_docs)
-
-    if not documents:
-        return None
-
-    return Chroma.from_documents(
-        documents=documents,
-        embedding=embedding_model,
-        ids=[f"rag_{uuid4().hex}_{i}" for i in range(len(documents))],
-        collection_name=f"rag_recovery_{uuid4().hex}",
-    )
-
-
-def _primary_statement_docs(
-    pages: List[Dict[str, Any]],
-) -> List[Document]:
-    """Identify consolidated primary statement pages."""
-
-    title_re = re.compile(
-        r"^consolidated\s+.*(?:income|profit|financial position|"
-        r"balance sheet|cash flow|equity)",
-        re.IGNORECASE,
-    )
-
-    documents = []
-
-    for page in pages:
-        text = _page_text(page)
-
-        if _is_company_statement(text):
-            continue
-
-        lines = [
-            line.strip()
-            for line in text.splitlines()
-            if line.strip()
-        ]
-
-        if not lines or not title_re.search(lines[0]):
-            continue
-
-        documents.append(
-            Document(
-                page_content=text,
-                metadata={
-                    "page_number": _page_number(page),
-                    "is_primary": True,
-                },
-            )
-        )
-
-    return documents
-
-
-def _primary_docs_for_worksheet(
-    documents: List[Document],
-    worksheet: str,
-) -> List[Document]:
-    hints = WORKSHEET_HINTS.get(_normalize(worksheet))
-
-    if not hints:
-        return []
-
-    return [
-        doc for doc in documents
-        if any(
-            hint in next(
-                (
-                    line.strip().lower()
-                    for line in doc.page_content.splitlines()
-                    if line.strip()
-                ),
-                "",
-            )
-            for hint in hints
-        )
-    ]
-
-
-def _build_query(metric: Dict[str, Any]) -> str:
-    """Build a retrieval query using metric information and context."""
-
-    variable = str(metric.get("variable") or "")
-    worksheet = str(metric.get("worksheet") or "")
-    description = str(metric.get("description") or "")
-    formula = str(metric.get("formula") or "")
-    additional_rules = _metric_additional_rules(metric)
-
-    expansion = QUERY_EXPANSIONS.get(
-        _normalize(variable),
-        "",
-    )
-
-    parts = [
-        variable,
-        description,
-        formula,
-        expansion,
-        additional_rules,
-        worksheet.replace("_", " "),
-    ]
-
-    return " ".join(
-        part.strip()
-        for part in parts
-        if part and part.strip()
-    )
+    return filtered
 
 
 def _empty_answer(metric: Dict[str, Any]) -> Dict[str, Any]:
@@ -441,114 +591,342 @@ def _empty_answer(metric: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _missing_years(
-    metric: Dict[str, Any],
-    years: List[Any],
-    answers_by_year: Dict[Any, List[Dict[str, Any]]],
-) -> List[Any]:
-    """Identify years for which a metric has no extracted answer."""
+def _is_calculated_subtotal(metric: Dict[str, Any]) -> bool:
+    if metric.get("worksheet") != "Income_Statement":
+        return False
 
-    missing = []
+    formula = metric.get("formula")
+    return bool(
+        formula
+        and str(formula).strip().lower() not in {"none", "null"}
+    ) or _normalize(metric.get("variable")) == (
+        "net income before extraordinaries"
+    )
 
-    for year in years:
-        matches = [
-            answer
-            for answer in answers_by_year.get(year, [])
-            if _metric_key(answer) == _metric_key(metric)
-        ]
 
-        if not matches or all(
-            str(item.get("answer") or "").strip().upper()
-            in {"", "N/A", "NA", "NONE"}
-            for item in matches
+def _primary_statement_docs(
+    pages: List[Dict[str, Any]],
+) -> List[Document]:
+    title_pattern = re.compile(
+        r"^consolidated\s+(?:(?:statements?\s+of\s+)?"
+        r"(?:comprehensive\s+income|income|profit\s+(?:and|or)\s+loss|"
+        r"financial\s+position|cash\s*flows?|changes\s+in\s+equity)"
+        r"|balance\s+sheets?)\b",
+        re.IGNORECASE,
+    )
+
+    docs = []
+    seen_pages = set()
+
+    for page in pages:
+        text = (
+            page.get("text")
+            or page.get("content")
+            or page.get("page_content")
+            or ""
+        )
+        if _is_company_statement(text):
+            continue
+
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        page_number = _safe_int(
+            page.get("page_number", page.get("page")), -1
+        )
+
+        if (
+            len(lines) < 2
+            or not title_pattern.match(lines[0])
+            or re.fullmatch(r"\d+", lines[1])
+            or page_number in seen_pages
         ):
-            missing.append(year)
+            continue
 
-    return missing
+        seen_pages.add(page_number)
+        docs.append(
+            Document(
+                page_content=text,
+                metadata={
+                    "page_number": page_number,
+                    "is_primary": True,
+                    "is_company": False,
+                },
+            )
+        )
+
+    return docs
+
+
+def _primary_docs_for_worksheet(
+    docs: List[Document],
+    worksheet: str,
+) -> List[Document]:
+    hints = WORKSHEET_HINTS.get(worksheet)
+
+    if hints is None:
+        return docs
+    if not hints:
+        return []
+
+    return [
+        doc for doc in docs
+        if any(
+            hint in next(
+                (
+                    line.strip().lower()
+                    for line in doc.page_content.splitlines()
+                    if line.strip()
+                ),
+                "",
+            )
+            for hint in hints
+        )
+    ]
+
+
+def _build_inmemory_index(
+    pages: List[Dict[str, Any]],
+    embedding_model: AzureOpenAIEmbeddings,
+    chunk_size: int,
+    chunk_overlap: int,
+    page_char_limit: int,
+) -> Optional[Chroma]:
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+        separators=["\n\n", "\n", ". ", " ", ""],
+    )
+    docs = []
+
+    for page in pages:
+        text = (
+            page.get("text")
+            or page.get("content")
+            or page.get("page_content")
+            or ""
+        )
+        if not text.strip() or _is_company_statement(text):
+            continue
+
+        metadata = {
+            "page_number": _safe_int(
+                page.get("page_number", page.get("page")), -1
+            ),
+            "is_company": False,
+            "categories": ",".join(page.get("categories") or []),
+        }
+
+        if len(text) <= page_char_limit:
+            docs.append(Document(page_content=text, metadata=metadata))
+        else:
+            docs.extend(
+                splitter.create_documents(
+                    [text], metadatas=[metadata]
+                )
+            )
+
+    if not docs:
+        return None
+
+    return Chroma.from_documents(
+        docs,
+        embedding_model,
+        ids=[f"doc_{i:06d}" for i in range(len(docs))],
+        collection_name=f"rag_recovery_{uuid4().hex}",
+    )
+
+
+def _build_query(
+    variable: str,
+    worksheet: str,
+    description: str,
+) -> str:
+    expansion = QUERY_EXPANSIONS.get(_normalize(variable), "")
+    return " ".join(
+        part for part in (
+            variable,
+            worksheet.replace("_", " "),
+            description,
+            expansion,
+        )
+        if part
+    )
+
+
+@lru_cache(maxsize=2)
+def _reranker(model_name: str) -> CrossEncoder:
+    return CrossEncoder(model_name)
+
+
+def _rerank(
+    docs: List[Document],
+    query: str,
+    worksheet: str,
+    settings: Any,
+    top_n: int,
+) -> List[Document]:
+    docs = [
+        doc for doc in docs
+        if not _is_company_statement(doc.page_content)
+    ]
+    if not docs:
+        return []
+
+    try:
+        model = _reranker(settings.rag_rerank_model)
+        scores = model.predict([
+            (query, doc.page_content) for doc in docs
+        ])
+
+        ranked = sorted(
+            zip(scores, docs),
+            key=lambda item: (
+                -float(item[0]),
+                _safe_int(item[1].metadata.get("page_number")),
+            ),
+        )
+        return [doc for _, doc in ranked[:top_n]]
+
+    except Exception:
+        logger.exception("Reranking failed; using retrieval order.")
+        return docs[:top_n]
+
+
+def _format_already_extracted(
+    answers_by_year: Dict[Any, List[Dict[str, Any]]],
+    worksheet: str,
+) -> str:
+    lines = []
+
+    for year, items in answers_by_year.items():
+        entries = [
+            f"{item['variable']}={item['answer']}"
+            for item in items
+            if item.get("worksheet") == worksheet
+            and item.get("answer") not in (None, "", "N/A")
+            and float(item.get("confidence") or 0) >= 0.85
+        ]
+        if entries:
+            label = str(year) if year is not None else "Latest"
+            lines.append(f"{label}: " + "; ".join(entries))
+
+    return "\n".join(lines)
+
+
+def _format_source_fields(
+    fields: Any,
+    answer: str,
+) -> List[str]:
+    result = [
+        str(field).strip()
+        for field in (fields or [])
+        if str(field).strip()
+    ]
+    clean_answer = str(answer or "").strip().strip("()-")
+
+    if len(result) == 1 and clean_answer:
+        field = result[0]
+        if not re.search(r"\d", field):
+            result[0] = f"{field} – {clean_answer}"
+
+    return result
+
+
+def _amount_key(value: str) -> str:
+    text = str(value or "").strip()
+    if text.upper() in {"", "N/A", "NA", "NONE"}:
+        return ""
+
+    negative = (
+        text.startswith("(") and text.endswith(")")
+    ) or text.startswith("-")
+    digits = re.sub(r"[^\d]", "", text).lstrip("0")
+
+    if not digits:
+        return ""
+
+    return ("-" if negative else "") + digits
+
+
+def _safe_hyperlink(page_number: Any, source_link: str) -> str:
+    return build_hyperlink(
+        _safe_int(page_number, -1),
+        source_link,
+    )
 
 
 def _apply_match(
     answers_by_year: Dict[Any, List[Dict[str, Any]]],
     metric: Dict[str, Any],
     match: Any,
-    year: Any,
+    years: List[Any],
     retrieved_docs: List[Document],
+    used_amounts: Dict[Tuple[Any, str], Set[str]],
     source_link: str,
 ) -> None:
-    """Validate and apply a structured extraction result."""
+    variable = metric.get("variable")
+    worksheet = metric.get("worksheet")
+    year = getattr(match, "year", None) or (years[0] if years else None)
 
     if year not in answers_by_year:
         return
 
     if (
-        _normalize(getattr(match, "variable", None))
-        != _normalize(metric.get("variable"))
+        _normalize(getattr(match, "variable", "")) != _normalize(variable)
+        or _normalize(getattr(match, "worksheet", "")) != _normalize(worksheet)
     ):
         return
 
-    if (
-        _normalize(getattr(match, "worksheet", None))
-        != _normalize(metric.get("worksheet"))
-    ):
+    answer = normalize_answer_sign(
+        str(getattr(match, "answer", "") or "").strip()
+    )
+    if str(answer).upper() in {"", "N/A", "NA", "NONE"}:
         return
 
-    answer = str(getattr(match, "answer", "") or "").strip()
-
-    if answer.upper() in {"", "N/A", "NA", "NONE"}:
-        return
+    amount_key = _amount_key(str(answer))
+    if amount_key and worksheet != "report_metadata":
+        used = used_amounts.setdefault((year, worksheet), set())
+        if amount_key in used:
+            return
+        used.add(amount_key)
 
     try:
-        confidence = float(getattr(match, "confidence", 0.0))
+        confidence = float(getattr(match, "confidence", 0) or 0)
+        if not math.isfinite(confidence):
+            confidence = 0.0
     except (TypeError, ValueError):
-        return
+        confidence = 0.0
 
-    if not math.isfinite(confidence) or not 0 <= confidence <= 1:
-        return
-
-    page = _safe_int(getattr(match, "page_number", -1))
-
-    valid_pages = {
-        _safe_int(doc.metadata.get("page_number"))
-        for doc in retrieved_docs
-    }
-
-    if page < 0 or page not in valid_pages:
-        logger.warning(
-            "Skipping answer for %s: page %s is not in retrieved context.",
-            metric.get("variable"),
-            page,
-        )
-        return
-
-    source_fields = [
-        str(field).strip()
-        for field in (getattr(match, "source_fields", None) or [])
-        if str(field).strip()
-    ]
+    page_number = _safe_int(
+        getattr(match, "page_number", -1), -1
+    )
 
     for item in answers_by_year[year]:
         if (
-            _metric_key(item) == _metric_key(metric)
-            and str(item.get("answer") or "").upper() == "N/A"
+            _normalize(item.get("variable")) == _normalize(variable)
+            and _normalize(item.get("worksheet")) == _normalize(worksheet)
+            and item.get("answer") == "N/A"
         ):
             item.update({
                 "answer": answer,
                 "confidence": confidence,
-                "page_number": page,
-                "source_fields": source_fields,
-                "formula": metric.get("formula"),
+                "source_fields": _format_source_fields(
+                    getattr(match, "source_fields", None),
+                    str(answer),
+                ),
                 "source_heading": getattr(
                     match, "source_heading", None
                 ),
-                "source_text": getattr(
-                    match, "source_text", None
-                ) or "",
-                "source_link": build_hyperlink(page, source_link),
+                "source_text": getattr(match, "source_text", None) or "",
+                "page_number": page_number,
+                "formula": metric.get("formula"),
+                "source_link": _safe_hyperlink(
+                    page_number, source_link
+                ),
                 "rag_extracted": "Yes",
                 "retrieved_chunks": [
                     {
                         "page_number": _safe_int(
-                            doc.metadata.get("page_number")
+                            doc.metadata.get("page_number"), -1
                         ),
                         "content": doc.page_content,
                     }
@@ -558,240 +936,290 @@ def _apply_match(
             break
 
 
+def _enforce_income_statement_signs(
+    answers_by_year: Dict[Any, List[Dict[str, Any]]],
+) -> None:
+    for items in answers_by_year.values():
+        for item in items:
+            if item.get("worksheet") != "Income_Statement":
+                continue
+            if _normalize(item.get("variable")) not in EXPENSE_VARIABLES:
+                continue
+
+            answer = str(item.get("answer") or "").strip()
+            if answer.upper() in {"", "N/A", "NA", "NONE", "0"}:
+                continue
+
+            if not (answer.startswith("(") and answer.endswith(")")):
+                item["answer"] = f"({answer.lstrip('-')})"
+
+
+def _signed_number(value: Any) -> Optional[float]:
+    text = str(value or "").strip().replace(",", "")
+    if text.upper() in {"", "N/A", "NA", "NONE"}:
+        return None
+
+    negative = (
+        text.startswith("(") and text.endswith(")")
+    ) or text.startswith("-")
+
+    try:
+        number = float(text.strip("()-"))
+        return -number if negative else number
+    except ValueError:
+        return None
+
+
+def _format_signed(value: float) -> str:
+    return f"({abs(value):,.0f})" if value < 0 else f"{value:,.0f}"
+
+
+def _compute_income_statement_subtotals(
+    answers_by_year: Dict[Any, List[Dict[str, Any]]],
+    excel_data: List[Dict[str, Any]],
+    errors: List[str],
+) -> None:
+    rows = sorted(
+        (
+            metric for metric in excel_data
+            if metric.get("worksheet") == "Income_Statement"
+        ),
+        key=lambda metric: _safe_int(metric.get("row_id")),
+    )
+
+    for year, items in answers_by_year.items():
+        by_variable = {
+            _normalize(item.get("variable")): item
+            for item in items
+            if item.get("worksheet") == "Income_Statement"
+        }
+
+        running_total = 0.0
+        section_total = 0.0
+        section_count = 0
+        cumulative = True
+
+        for metric in rows:
+            variable = _normalize(metric.get("variable"))
+            item = by_variable.get(variable)
+
+            if not _is_calculated_subtotal(metric):
+                number = (
+                    _signed_number(item.get("answer"))
+                    if item else None
+                )
+                if number is not None:
+                    section_total += number
+                    section_count += 1
+                continue
+
+            subtotal = (
+                running_total if cumulative else 0.0
+            ) + section_total
+
+            if item and (cumulative or section_count):
+                item["answer"] = _format_signed(subtotal)
+                item["formula"] = "calculated subtotal"
+                item["confidence"] = 1.0
+                errors.append(
+                    f"{metric.get('variable')} ({year}) calculated: "
+                    f"{item['answer']}"
+                )
+
+            if cumulative:
+                running_total = subtotal
+
+            section_total = 0.0
+            section_count = 0
+
+            if variable == "net income":
+                cumulative = False
+
+
 def _extract_metric_pass(
     *,
     metrics: List[Dict[str, Any]],
     years: List[Any],
     answers_by_year: Dict[Any, List[Dict[str, Any]]],
+    used_amounts: Dict[Tuple[Any, str], Set[str]],
     vectorstore: Chroma,
     primary_docs: List[Document],
     structured_llm: Any,
+    settings: Any,
     source_link: str,
     retrieve_k: int,
+    rerank_top_n: int,
     errors: List[str],
 ) -> None:
-    """Retrieve context and extract values for missing metrics."""
-
     retriever = vectorstore.as_retriever(
         search_kwargs={"k": retrieve_k}
     )
 
     for metric in metrics:
-        worksheet = metric.get("worksheet") or ""
-        variable = metric.get("variable") or ""
-        additional_rules = _metric_additional_rules(metric)
-
-        target_years = _missing_years(
-            metric,
-            years,
-            answers_by_year,
-        )
-
-        if not target_years:
-            continue
+        variable = metric.get("variable", "")
+        worksheet = metric.get("worksheet", "")
+        description = metric.get("description", "")
+        query = _build_query(variable, worksheet, description)
 
         try:
-            query = _build_query(metric)
+            docs = retriever.invoke(query)
 
-            retrieved_docs = retriever.invoke(query)
-
-            retrieved_docs = [
-                doc for doc in retrieved_docs
-                if not _is_company_statement(doc.page_content)
-            ]
+            if getattr(settings, "rag_rerank_enabled", True):
+                docs = _rerank(
+                    docs,
+                    query,
+                    worksheet,
+                    settings,
+                    rerank_top_n,
+                )
+            else:
+                docs = docs[:rerank_top_n]
 
             sheet_primary_docs = _primary_docs_for_worksheet(
-                primary_docs,
-                worksheet,
+                primary_docs, worksheet
             )
+            primary_pages = {
+                doc.metadata.get("page_number")
+                for doc in sheet_primary_docs
+            }
 
-            context_docs = []
+            context_docs = list(sheet_primary_docs)
             seen = set()
 
-            for doc in sheet_primary_docs + retrieved_docs:
+            for doc in docs:
+                if _is_company_statement(doc.page_content):
+                    continue
+
                 key = (
-                    _safe_int(doc.metadata.get("page_number")),
+                    doc.metadata.get("page_number"),
                     doc.page_content,
                 )
+                if key[0] in primary_pages or key in seen:
+                    continue
 
-                if key not in seen:
-                    context_docs.append(doc)
-                    seen.add(key)
-
-            if not context_docs:
-                errors.append(
-                    f"{variable} ({worksheet}): no context retrieved."
-                )
-                continue
+                context_docs.append(doc)
+                seen.add(key)
 
             context = "\n\n".join(
-                f"[Page {doc.metadata.get('page_number', '?')}]"
-                f"\n{doc.page_content}"
+                f"[Page {doc.metadata.get('page_number', '?')}]\n"
+                f"{doc.page_content}"
                 for doc in context_docs
             )
 
-            user_metrics = [{
+            user_prompt = get_user_prompt([{
                 "worksheet": worksheet,
                 "variable": variable,
-                "description": metric.get("description"),
+                "description": description,
                 "formula": metric.get("formula"),
-            }]
+            }])
 
-            user_prompt = get_user_prompt(user_metrics)
-
-            recovery_prompt = build_rag_recovery_user_prompt(
+            prompt = build_rag_recovery_user_prompt(
                 user_prompt=user_prompt,
-                years=target_years,
+                years=years,
                 context=context,
                 worksheet=worksheet,
-                additional_rules=additional_rules,
-                already_extracted="",
+                description=description,
+                additional_rules=metric.get("additional_rules", ""),
+                formula=metric.get("formula", ""),
+                priority=metric.get("priority"),
+                already_extracted=_format_already_extracted(
+                    answers_by_year, worksheet
+                ),
             )
 
-            response = structured_llm.invoke([
-                SystemMessage(content=RAG_RECOVERY_SYSTEM_PROMPT),
-                HumanMessage(content=recovery_prompt),
-            ])
+            response: MultiYearExtractionResponse = (
+                structured_llm.invoke([
+                    SystemMessage(
+                        content=RAG_RECOVERY_SYSTEM_PROMPT
+                    ),
+                    HumanMessage(content=prompt),
+                ])
+            )
 
             errors.extend(response.errors or [])
 
             for match in response.answers or []:
-                year = _resolve_year(
-                    getattr(match, "year", None),
-                    target_years,
-                )
-
-                if year is None:
-                    continue
-
                 _apply_match(
                     answers_by_year=answers_by_year,
                     metric=metric,
                     match=match,
-                    year=year,
-                    retrieved_docs=context_docs,
+                    years=years,
+                    retrieved_docs=docs,
+                    used_amounts=used_amounts,
                     source_link=source_link,
                 )
 
         except Exception as exc:
             errors.append(
-                f"RAG recovery error for {variable} "
-                f"on {worksheet}: {exc}"
+                f"RAG recovery failed for '{variable}': {exc}"
             )
             logger.exception(
-                "RAG recovery failed for %s on %s",
-                variable,
-                worksheet,
+                "RAG recovery failed for %s", variable
             )
-
-
-def _build_llm(settings: Any):
-    """Initialize a deterministic structured extraction LLM."""
-
-    llm = create_llm(
-        azure_deployment=settings.rag_llm_model,
-        top_p=1.0,
-    )
-
-    try:
-        llm = llm.bind(
-            temperature=0.0,
-            seed=42,
-        )
-    except Exception:
-        llm = llm.bind(temperature=0.0)
-
-    return (
-        llm.with_structured_output(MultiYearExtractionResponse)
-        .with_retry(
-            wait_exponential_jitter=True,
-            stop_after_attempt=3,
-        )
-    )
 
 
 def rag_recovery(state: FinancialGraphState) -> dict:
-    """Run financial RAG extraction and retry missing metrics."""
-
-    metrics = [
-        metric.copy()
-        for metric in (state.get("excel_data", []) or [])
-        if not TEST_WORKSHEET
-        or metric.get("worksheet") == TEST_WORKSHEET
-    ]
+    excel_data = list(state.get("excel_data", []) or [])
+    selected_pages = sorted(
+        state.get("selected_pages", []) or [],
+        key=lambda page: _safe_int(
+            page.get("page_number", page.get("page"))
+        ),
+    )
+    selected_pages = _filter_consolidated_pages(selected_pages)
     errors = list(state.get("errors", []) or [])
 
-    if not metrics:
-        return {
-            "original_answers": [],
-            "answers": [],
-            "answers_by_year": {},
-            "years": [],
-            "errors": errors + [
-                f"No template metrics supplied for worksheet: "
-                f"{TEST_WORKSHEET}."
-            ],
-            "use_rag": False,
-        }
+    if TEST_SHEET:
+        excel_data = [
+            metric for metric in excel_data
+            if metric.get("worksheet") == TEST_SHEET
+        ]
 
-    for metric in metrics:
-        metric["additional_rules"] = _metric_additional_rules(metric)
-
-    pages = sorted(
-        state.get("selected_pages", []) or [],
-        key=_page_number,
-    )
-    pages = _filter_pages(pages)
-
-    if not pages:
-        empty = [_empty_answer(metric) for metric in metrics]
-
+    if not selected_pages:
+        empty = [_empty_answer(metric) for metric in excel_data]
         return {
             "original_answers": empty,
             "answers": empty,
             "answers_by_year": {},
             "years": [],
-            "errors": errors + ["No selected financial-report pages."],
+            "errors": errors + ["No selected pages available for RAG."],
             "use_rag": False,
         }
 
-    years = detect_years(pages) or [None]
-
+    years = detect_years(selected_pages) or [None]
     answers_by_year = {
-        year: [_empty_answer(metric) for metric in metrics]
+        year: [_empty_answer(metric) for metric in excel_data]
         for year in years
     }
 
-    settings = get_settings()
+    metrics = sorted(
+        (
+            metric for metric in excel_data
+            if not _is_calculated_subtotal(metric)
+        ),
+        key=lambda metric: (
+            str(metric.get("worksheet", "")),
+            _safe_int(metric.get("row_id")),
+        ),
+    )
 
+    if not metrics:
+        latest = years[0]
+        answers = answers_by_year.get(latest, [])
+        return {
+            "original_answers": answers,
+            "answers": answers,
+            "answers_by_year": answers_by_year,
+            "years": [year for year in years if year is not None],
+            "errors": errors,
+            "use_rag": False,
+        }
+
+    settings = get_settings()
     source_link = (
-        getattr(settings, "sharepoint_link", "")
+        settings.sharepoint_link
         + state.get("pdf_file_name", "").replace(" ", "%20")
     )
-
-    chunk_size = max(
-        _safe_int(getattr(settings, "rag_chunk_size", 2000), 2000),
-        500,
-    )
-    chunk_overlap = max(
-        _safe_int(getattr(settings, "rag_chunk_overlap", 200), 200),
-        0,
-    )
-    retrieve_k = max(
-        _safe_int(
-            getattr(settings, "rag_similarity_top_k", 12),
-            12,
-        ),
-        1,
-    )
-    retrieve_multiplier = max(
-        _safe_int(
-            getattr(settings, "rag_retrieve_multiplier", 1),
-            1,
-        ),
-        1,
-    )
-    retrieve_k *= retrieve_multiplier
 
     try:
         embedding_model = AzureOpenAIEmbeddings(
@@ -803,69 +1231,88 @@ def rag_recovery(state: FinancialGraphState) -> dict:
             ),
         )
 
-        vectorstore = _build_index(
-            pages=pages,
-            embedding_model=embedding_model,
-            chunk_size=chunk_size,
-            chunk_overlap=chunk_overlap,
+        vectorstore = _build_inmemory_index(
+            selected_pages,
+            embedding_model,
+            _safe_int(settings.rag_chunk_size, 2000),
+            _safe_int(settings.rag_chunk_overlap, 200),
+            _safe_int(
+                getattr(settings, "rag_page_char_limit", 4000),
+                4000,
+            ),
         )
 
         if vectorstore is None:
-            raise ValueError(
-                "No valid documents available for indexing."
-            )
+            raise ValueError("Unable to build the RAG index.")
 
-        structured_llm = _build_llm(settings)
+        llm = create_llm(
+            azure_deployment=settings.rag_llm_model,
+            top_p=1.0,
+        )
+
+        try:
+            llm = llm.bind(temperature=0.0, seed=42)
+        except Exception:
+            llm = llm.bind(temperature=0.0)
+
+        structured_llm = (
+            llm.with_structured_output(MultiYearExtractionResponse)
+            .with_retry(
+                wait_exponential_jitter=True,
+                stop_after_attempt=3,
+            )
+        )
 
     except Exception as exc:
-        logger.exception("RAG initialization failed.")
-
-        empty = [_empty_answer(metric) for metric in metrics]
-
+        logger.exception("RAG initialization failed")
         return {
-            "original_answers": empty,
-            "answers": empty,
-            "answers_by_year": answers_by_year,
-            "years": [year for year in years if year is not None],
             "errors": errors + [f"RAG initialization failed: {exc}"],
             "use_rag": False,
         }
 
-    primary_docs = _primary_statement_docs(pages)
+    primary_docs = _primary_statement_docs(selected_pages)
+
+    retrieve_k = max(
+        _safe_int(settings.rag_similarity_top_k, 10)
+        * max(
+            _safe_int(
+                getattr(settings, "rag_retrieve_multiplier", 1), 1
+            ),
+            1,
+        ),
+        20,
+    )
+    rerank_top_n = max(
+        _safe_int(settings.rag_rerank_top_n, 8),
+        8,
+    )
+
+    used_amounts: Dict[Tuple[Any, str], Set[str]] = {}
 
     _extract_metric_pass(
         metrics=metrics,
         years=years,
         answers_by_year=answers_by_year,
+        used_amounts=used_amounts,
         vectorstore=vectorstore,
         primary_docs=primary_docs,
         structured_llm=structured_llm,
+        settings=settings,
         source_link=source_link,
         retrieve_k=retrieve_k,
+        rerank_top_n=rerank_top_n,
         errors=errors,
     )
 
-    retry_metrics = [
-        metric
-        for metric in metrics
-        if _missing_years(metric, years, answers_by_year)
-    ]
+    _enforce_income_statement_signs(answers_by_year)
+    _compute_income_statement_subtotals(
+        answers_by_year,
+        excel_data,
+        errors,
+    )
 
-    if retry_metrics:
-        _extract_metric_pass(
-            metrics=retry_metrics,
-            years=years,
-            answers_by_year=answers_by_year,
-            vectorstore=vectorstore,
-            primary_docs=primary_docs,
-            structured_llm=structured_llm,
-            source_link=source_link,
-            retrieve_k=retrieve_k * 2,
-            errors=errors,
-        )
-
-    latest_year = years[0] if years else None
-    answers = answers_by_year.get(latest_year, [])
+    latest = years[0]
+    answers = answers_by_year.get(latest, [])
 
     return {
         "original_answers": answers,
