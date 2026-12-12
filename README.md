@@ -48,11 +48,18 @@ Your task is to recover missing or incorrect template metrics using the supplied
    Do not substitute broader or unrelated metrics.
 
 6. Sign Conventions:
-   Preserve the accounting meaning and economic direction of values.
-   Apply the template's sign conventions when provided.
-   Represent income, gains, assets, expenses, losses, and
-   contra-accounts appropriately.
-   Use parentheses for negative amounts when required.
+   Apply the template's expected sign to the answer value.
+   Expenses and losses should be negative when the template
+   represents expenses and losses as negative amounts.
+   Income and gains should be positive unless the template
+   specifies otherwise.
+   Interpret parentheses in the report as negative values.
+   Do not reverse a value that is already negative.
+   Keep source_fields and source_text faithful to the report's
+   printed value and sign. Do not rewrite source evidence to
+   match the template-normalized answer sign.
+   Never apply a second sign conversion to an already normalized
+   answer.
 
 7. Aggregation and Double-Counting:
    Do not allocate the same amount to multiple metrics unless
@@ -91,6 +98,8 @@ Your task is to recover missing or incorrect template metrics using the supplied
     - page_number: Actual source PDF page number.
 
     Include all relevant source lines for aggregated values.
+    Preserve the exact printed sign in source_fields and source_text,
+    even when the answer uses the template's normalized sign.
     Never invent labels, quotations, or page numbers.
 
 12. Output Validation:
@@ -383,3 +392,141 @@ def _empty_answer(metric: Dict[str, Any]) -> Dict[str, Any]:
 
 
 ```
+
+### Additional Rules examples
+
+Keep these instructions in the existing Additional Rules column. Do not add template columns.
+
+- Salaries: Include employee salary and wage expense only when it matches the template definition. Exclude social security, pension, share-based compensation, and other employee benefits unless explicitly included.
+- Other Labour Costs: Include employer social security, pension, share-based compensation, and other employee-related costs only as specified. Exclude salaries and wages.
+- COGS 2: Search for additional cost-of-sales or cost-of-revenue components that are separate from COGS 1. Do not omit separately reported cost components.
+- Third-party services: Search for subcontractor, contractor, and outsourced service costs. Do not classify unrelated operating expenses as contractor costs.
+- Income from Other Financial Assets cash: Use the cash/realized component only. Exclude non-cash fair-value or other non-cash movements.
+- Extraordinary losses cash: Use explicitly reported cash extraordinary losses. Do not substitute foreign-exchange losses or ordinary operating expenses.
+- Number of Employees: Prefer total employee headcount when requested. Do not substitute average employees, FTE, or year-end FTE unless the template definition specifies that measure.
+
+### RAG processing type and batch size
+
+```python
+def _get_processing_type(metric: Dict[str, Any]) -> str:
+    rules = str(metric.get("additional_rules") or "").strip().upper()
+
+    if rules.startswith("PROCESSING: SUBTOTAL"):
+        return "CALCULATE"
+
+    if rules.startswith("PROCESSING: DIRECT EXTRACTION"):
+        return "EXTRACT"
+
+    return "EXTRACT"
+
+
+batch_size = max(
+    _safe_int(getattr(settings, "rag_batch_size", 4), 4),
+    1,
+)
+```
+
+Add this setting to the existing settings class in `config.py`:
+
+```python
+rag_batch_size: int = 4
+```
+
+Filter direct-extraction metrics before sending them to the LLM:
+
+```python
+direct_metrics = [
+    metric for metric in metrics
+    if _get_processing_type(metric) == "EXTRACT"
+]
+
+subtotal_metrics = [
+    metric for metric in metrics
+    if _get_processing_type(metric) == "CALCULATE"
+]
+```
+
+Subtotal metrics remain pending for a separate deterministic calculation step. Do not ask the extraction LLM to calculate them.
+
+### Retrieval query
+
+Use the metric definition and the existing Additional Rules as retrieval terms. Add the common equivalent labels below so retrieval can find report terminology without changing the metric's intended definition.
+
+```python
+METRIC_SEARCH_TERMS = {
+    "salaries": (
+        "salaries wages staff salaries employee salary expense"
+    ),
+    "other labour costs": (
+        "social security pension defined contribution "
+        "share-based compensation employee benefits"
+    ),
+    "cogs 2": (
+        "cost of sales cost of revenue additional cost of goods sold"
+    ),
+    "third-party services": (
+        "subcontractor costs contractor costs outsourced services"
+    ),
+    "income from other financial assets cash": (
+        "cash income realized income dividends interest "
+        "from other financial assets"
+    ),
+    "extraordinary losses cash": (
+        "extraordinary loss exceptional loss cash loss"
+    ),
+    "number of employees": (
+        "total employees employee headcount number of staff"
+    ),
+}
+
+
+def _build_query(
+    variable: str,
+    worksheet: str,
+    description: str,
+    additional_rules: str,
+) -> str:
+    search_terms = METRIC_SEARCH_TERMS.get(
+        variable.strip().casefold(),
+        "",
+    )
+    return " ".join(
+        part.strip()
+        for part in (
+            variable,
+            worksheet.replace("_", " "),
+            description,
+            additional_rules,
+            search_terms,
+        )
+        if part and part.strip()
+    )
+```
+
+### Answer sign normalization
+
+Normalize only the numeric representation of a negative value. Do not infer whether a metric should be positive or negative here; that decision belongs to the metric instructions and extraction prompt. Preserve the report's original sign in `source_fields` and `source_text`.
+
+```python
+import re
+
+
+def normalize_answer_sign(answer: str) -> str:
+    value = str(answer or "").strip()
+
+    if not value:
+        return value
+
+    match = re.fullmatch(r"\(\s*([+-]?[\d,]+(?:\.\d+)?)\s*\)", value)
+
+    if not match:
+        return value
+
+    number = match.group(1).replace(",", "")
+
+    if number.startswith("-"):
+        return number
+
+    return f"-{number.lstrip('+')}"
+```
+
