@@ -970,8 +970,6 @@ def _apply_match(
 
 def _remember_metric(
     memory: InMemoryChatMessageHistory,
-    metric: Dict[str, Any],
-    years: List[Optional[int]],
     answers_by_year: Dict[Any, List[Dict[str, Any]]],
 ) -> None:
     """Store accepted metric results for later metric calls in this run."""
