@@ -753,6 +753,7 @@ def _build_inmemory_index(
     embedding_model: AzureOpenAIEmbeddings,
     chunk_size: int,
     chunk_overlap: int,
+    collection_name: str,
 ) -> Optional[Chroma]:
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=chunk_size,
@@ -781,7 +782,7 @@ def _build_inmemory_index(
         documents=documents,
         embedding=embedding_model,
         ids=[f"rag_chunk_{index:06d}" for index in range(len(documents))],
-        collection_name=f"rag_recovery_{uuid4().hex}",
+        collection_name=collection_name,
     )
 
 
@@ -1084,6 +1085,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
             embedding_model=embedding_model,
             chunk_size=max(int(settings.rag_chunk_size), 500),
             chunk_overlap=max(int(settings.rag_chunk_overlap), 0),
+            collection_name=collection_name,
         )
         if vectorstore is None:
             return _empty_result(
@@ -1170,12 +1172,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
                 ):
                     accepted += 1
 
-            _remember_metric(
-                memory,
-                metric,
-                years,
-                answers_by_year,
-            )
+            _remember_metric(memory, answers_by_year)
 
             logger.info(
                 "RAG metric complete: worksheet=%s variable=%s "
@@ -1205,7 +1202,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         "years": [year for year in years if year is not None],
         "errors": errors,
         "use_rag": True,
-        "rag_collection_name": vectorstore._collection.name,
+        "rag_collection_name": collection_name,
     }
 ~~~
 
