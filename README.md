@@ -1068,6 +1068,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         settings.sharepoint_link
         + state.get("pdf_file_name", "").replace(" ", "%20")
     )
+    collection_name = f"rag_recovery_{uuid4().hex}"
 
     try:
         embedding_model = AzureOpenAIEmbeddings(
