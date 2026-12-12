@@ -1,297 +1,121 @@
 ### rag_recovery_prompt
 ```python
-"""Recovery prompts for template-driven financial spreading extraction."""
+"""Generic prompts for financial-statement RAG recovery."""
 
-from typing import List, Optional
+from typing import List, Optional, Union
 
 
-RAG_RECOVERY_SYSTEM_PROMPT = """You are a senior financial spreading analyst mapping audited financial statements into CreditLens templates.
+RAG_RECOVERY_SYSTEM_PROMPT = """You are a senior financial spreading analyst
+extracting financial information from audited annual reports into CreditLens
+templates.
+
+Your task is to identify, extract and calculate financial metrics using the
+provided Additional Rules and retrieved annual-report context.
+
+## Additional Rules — Sole Authority
+
+The template's Additional Rules column is the SOLE authority for all
+metric-specific extraction and calculation instructions.
+
+1. **Ignore Definition:** Do not use, interpret, rely on or apply the
+   Description/Definition column when extracting or calculating a metric.
+   If Description or Definition text is included in the supplied template
+   information, ignore it completely.
+
+2. **Follow Additional Rules Only:** Use Additional Rules to determine the
+   metric's accounting meaning, source selection, inclusions, exclusions,
+   classifications, mapping conditions and calculation methodology.
+   Do not replace, modify or supplement these instructions using the
+   Description/Definition column or assumptions based on the metric name.
+
+3. **Missing or Conflicting Rules:** If Additional Rules are missing,
+   incomplete or internally contradictory, do not fall back to the
+   Description/Definition column or invent an interpretation. Return N/A
+   when the requested value cannot be reliably established using the
+   Additional Rules and retrieved evidence.
 
 ## Core Extraction Rules
 
-1. Consolidated Figures Only:
-   Extract strictly from Consolidated Financial Statements and their
-   accompanying Notes. Never use standalone parent/company-only statements
-   when consolidated statements exist.
+1. **Consolidated Financial Information:**
+   Use consolidated financial statements and their relevant supporting notes.
+   Do not use standalone parent-company financial statements when consolidated
+   statements are available.
 
-2. Exact Units and Period Alignment:
-   Preserve the exact scale and units printed in the report.
-   Match each figure strictly to the requested fiscal year.
-   Never shift comparative-year figures into the current-year column.
+2. **Reporting Period:**
+   Match every extracted value to the requested fiscal year. Do not mix
+   current and comparative periods or use a closing balance for a period-flow
+   metric.
 
-3. Sign Conventions:
-   - Revenue, gains, interest received, financial income, asset balances,
-     equity balances, liability balances (unless contra-accounts), and
-     headcount are positive.
-   - Costs, COGS, operating expenses, salaries, employee benefits,
-     share-based compensation, lease expenses, depreciation, amortisation,
-     impairments, interest paid, tax expense, losses, and contra-account
-     balances must be negative and represented in parentheses.
-   - Example: (12,345).
+3. **Currency and Scale:**
+   Preserve the reporting currency and printed scale. Interpret figures
+   consistently with the units stated in the financial statements.
 
-4. No Duplicate Double-Counting:
-   Never reuse the same reported amount across multiple distinct template
-   variables unless a rule explicitly defines a residual allocation.
+4. **Source Selection:**
+   Search the supplied context for relevant statement lines and supporting
+   notes. Use accounting synonyms only when the source evidence satisfies
+   the applicable Additional Rules.
 
-5. Strict Grounding and Nulls:
-   Only extract values explicitly supported by the supplied report context.
-   If a line item is absent, ambiguous, zero, or not applicable, return
-   "N/A" unless the report explicitly presents a dash for that year.
-   Never fabricate or guess numbers.
+5. **Calculations and Aggregations:**
+   Perform calculations only when permitted by Additional Rules.
+   Every component must be supported by the supplied context and belong to
+   the same reporting entity, period, currency and scale.
+   Show each input and the complete arithmetic.
 
-6. Mandatory Source Tracking:
-   - Format every source_fields entry as:
-     "<Exact Report Line Name> – <Printed Value>".
-   - Populate source_text with the exact supporting report line(s),
-     including the relevant numbers.
-   - Provide the source PDF page number.
-   - Do not invent page numbers or source references.
+6. **Classification:**
+   Follow Additional Rules when distinguishing income and expenses, assets
+   and liabilities, cash and non-cash items, recognized expenses and cash
+   payments, and period movements and closing balances.
+   Do not infer a classification from a label alone.
 
-7. Prefer N/A Over Weak Matches:
-   Extract a metric only when the evidence directly supports its accounting
-   meaning. Do not map narrative commentary, tangential disclosures,
-   or unrelated figures merely to fill a blank row.
+7. **Sign Convention:**
+   Present income, revenue, gains and positive balances as positive values.
+   Present expenses, costs and losses as negative values in parentheses,
+   following the applicable extraction convention and Additional Rules.
 
-8. Comparative-Year Validation:
-   Check the requested year against the column heading in the source.
-   Do not confuse current-year and prior-year values.
+8. **Avoid Double Counting:**
+   Do not reuse the same reported amount across different metrics unless
+   Additional Rules explicitly permit the allocation, component mapping
+   or residual calculation.
 
-9. Formula-Driven Rows:
-   If the template provides a formula, do not independently extract a
-   substitute amount. Leave the value as "N/A" for calculation downstream.
+9. **Strict Evidence Grounding:**
+   Extract only values directly supported by the retrieved financial-report
+   context. Do not fabricate, estimate, infer or substitute unrelated
+   amounts. Do not treat missing values or N/A as zero unless explicitly
+   permitted by Additional Rules or directly supported by the report.
 
-10. Evidence Validation:
-    The selected value must be present in the retrieved context.
-    The source_text must support both the selected amount and its
-    classification as the requested metric.
+10. **Source Tracking:**
+    For every extracted value, provide the exact source line name, printed
+    value, report page and relevant statement or note heading.
+    Populate source_fields with the reported line name and value.
+    Populate source_text with the supporting report text.
+    For calculated values, include all input lines and the calculation.
+
+11. **N/A Handling:**
+    Return N/A when the metric is not disclosed, the evidence is ambiguous,
+    the source does not satisfy Additional Rules, or a required calculation
+    cannot be supported. Use page_number = -1 and an empty source_fields
+    list when no valid source is available.
+
+12. **Independent Review:**
+    Before finalizing an extraction, review the selected source, value,
+    reporting period, classification, sign and any calculation against
+    Additional Rules. Reject unsupported matches instead of selecting the
+    first plausible result.
 """
 
 
-INCOME_STATEMENT_RULES = """## Worksheet-Specific Rules: Income_Statement
+def _format_additional_rules(
+    additional_rules: Optional[Union[str, List[str]]],
+) -> str:
+    """Normalize Additional Rules into a readable string."""
+    if isinstance(additional_rules, list):
+        return "\n".join(
+            str(rule).strip()
+            for rule in additional_rules
+            if str(rule).strip()
+        )
 
-Apply these generalized CreditLens mapping rules when extracting
-Income_Statement metrics from any annual report:
-
-1. Net Sales 1, 2, 3:
-   Map primary operating revenue (e.g., Revenue, Net sales, Turnover,
-   Non-interest revenue) to Net Sales 1.
-   Map secondary distinct revenue streams only if reported separately
-   on the face of the Income Statement. Otherwise leave Net Sales 2
-   and Net Sales 3 as "N/A".
-
-2. Cost of Goods Sold 1, 2, 3:
-   - Map direct product/service cost of sales to Cost of Goods Sold 1.
-   - Map secondary direct transaction/processing costs to Cost of Goods
-     Sold 2.
-   - Leave Cost of Goods Sold 3 as "N/A" unless a third distinct direct
-     COGS line exists.
-   All costs must be negative.
-
-3. 3rd Party Svc's (Sub-Contr Work):
-   Extract external contractor, freelancer, or subcontracted service
-   expenses from the operating expense footnote as a negative expense.
-
-4. Other Income:
-   Extract operating non-core income reported on the Income Statement.
-
-5. Salaries:
-   Extract base Salaries and wages from the employee benefits footnote.
-   Do not use a broader employee cost line if it includes costs mapped
-   separately to other template rows.
-
-6. Pension Costs & Empl Benefit - cash:
-   Extract employer pension expenses and post-employment benefit costs
-   as negative expenses.
-
-7. Share Options & Assoc Costs - non-cash:
-   Extract equity-settled share-based compensation as a negative expense,
-   even when sourced from a Cash Flow Statement where non-cash add-backs
-   appear positive.
-
-8. Other Labour Costs:
-   Combine remaining employee benefit expenses not already captured in
-   Salaries, Pension Costs, or Share Options.
-   Include social security costs and other statutory/payroll staff costs.
-   Do not use a combined social security and pension line when pension
-   costs are separately disclosed.
-
-9. Operating Lease payments:
-   Extract short-term and low-value lease expenses or operating lease
-   rental expenses expensed in operating expenses.
-
-10. General Costs:
-    Compute as the residual Total other operating expenses after deducting
-    line items already extracted separately into:
-    - 3rd Party Svc's (Sub-Contr Work)
-    - Operating Lease payments
-
-    List the total and each deducted component in source_fields.
-
-11. Operational Provisions - cash & non-cash:
-    Leave as "N/A" unless a standalone operating provision charge is
-    reported outside Other operating expenses.
-    Do not extract IFRS 9 trade receivable ECL allowance movements when
-    already embedded in Other operating expenses.
-
-12. Depreciation and Amortization:
-    - Depreciation: Sum depreciation of property, plant and equipment
-      and depreciation of right-of-use assets.
-    - Amortization: Extract amortization of intangible assets.
-    Both must be negative expenses.
-
-13. Interest Received and Interest Paid:
-    - Interest Received - cash: Extract interest income received as
-      a positive figure.
-    - Interest Paid - cash: Extract interest expense paid as a
-      negative figure.
-    - Leave non-cash interest rows as "N/A" when finance income and
-      finance expense are already represented in another mapped row.
-
-14. Income from Other Finan Assets - cash:
-    Extract from the Income Statement face by netting total Finance income
-    against total Finance expense.
-    Do not deduct Interest Received - cash from Finance income.
-
-15. Income from Other Finan Assets - non-cash:
-    Extract non-cash fair value re-measurement gains or losses on
-    financial instruments at fair value through profit or loss.
-    Do not extract a net Other financial results line if it mixes
-    FVPL with foreign exchange or derivative losses mapped elsewhere.
-
-16. Income Tax - cash and Income Tax - non-cash:
-    - Income Tax - cash: Extract current income tax expense.
-    - Income Tax - non-cash: Extract deferred income tax expense.
-    Both must be negative.
-    Do not use combined face-level income taxes as current tax expense.
-
-17. Forex Gains vs. Forex Losses:
-    Check the Finance / Other Financial Results footnote for net foreign
-    exchange gains or losses.
-    If the net figure is a gain, populate Forex Gains and leave Forex
-    Losses as "N/A".
-    If the net figure is a loss, populate Forex Losses and leave Forex
-    Gains as "N/A".
-
-18. Extraordinary Losses - cash / non-cash:
-    Extract explicitly disclosed non-operating one-off losses, such as
-    fair value re-measurement of derivative liabilities, as negative figures.
-
-19. Number of Employees:
-    Extract year-end closing headcount.
-    Never use average number of employees or FTE when closing headcount
-    is available.
-
-20. Capitalized Subtotals:
-    Leave the following rows as "N/A" because they are calculated
-    deterministically from extracted line items:
-    GROSS INCOME, Sustainable EBITDA, EBITDA, EBIT, EBT,
-    NET INCOME BEFORE EXTRAORDINARIES, NET INCOME,
-    DIVIDENDS AND ADJUSTMENTS.
-
-21. Dividends and Adjustments:
-    Leave dividend and retained earnings adjustment rows as "N/A"
-    unless distributions or profit appropriations are explicitly
-    presented on the Income Statement itself.
-    Do not pull equity movement lines from the Statement of Changes
-    in Equity into the Income Statement.
-"""
-
-
-BALANCE_SHEET_RULES = """## Worksheet-Specific Rules: Balance Sheet Tabs
-
-Apply these rules across Fixed_and_NonCurrent_Assets, Current_Assets,
-Net_Worth, Other_Risk_Bearing_Capital, Provisions,
-Long_Term_Liabilities, and Current_Liabilities:
-
-1. Extract year-end balances from the Consolidated Statement of Financial
-   Position and supporting notes.
-
-2. Gross vs. Accumulated D&A / Carrying Value:
-   - When gross cost is requested, extract gross carrying cost from the
-     asset movement schedule if available.
-   - Otherwise extract net carrying amount into the appropriate net line.
-   - Leave gross and accumulated lines as "N/A" if not separately reported.
-   - Accumulated depreciation and amortisation must be negative.
-
-3. Right-of-Use Assets and Lease Liabilities:
-   - Map Right-of-use assets to the appropriate non-current asset row.
-   - Split lease liabilities strictly between non-current and current
-     liability rows.
-
-4. Receivables and Cash:
-   - Map trade receivables to Accounts Receivable Trade or Other Receivables
-     according to the footnote breakdown.
-   - Map Cash and cash equivalents to the relevant cash row.
-   - Exclude restricted cash when reported separately.
-
-5. Equity:
-   - Issued/share capital to Share Capital.
-   - Share premium to Share Premium.
-   - Retained earnings to Cum Retained Earnings.
-   - Profit for the year to Undistributed Profits when separately presented.
-   - Treasury shares to Treasury Stock (-) as a negative figure.
-
-6. Provisions and Deferred Taxes:
-   - Map non-current deferred tax liabilities to Deferred Taxes Liability.
-   - Map employee and other provisions to the appropriate provisions rows.
-
-7. Capitalized Subtotals:
-   Leave capitalized Balance Sheet subtotal rows as "N/A" unless directly
-   matched to an unambiguous reported subtotal without double-counting.
-"""
-
-
-OFF_BALANCE_SHEET_RULES = """## Worksheet-Specific Rules: Off_Balance_Sheet_Liabilities
-
-1. Extract off-balance-sheet commitments and contingencies strictly from
-   the Commitments and Contingencies / Leases footnotes:
-   - OW Operational Leases: Undiscounted future minimum lease payments
-     for short-term, low-value, or non-cancellable leases not recognized
-     on the Balance Sheet.
-   - OW Third Party Guarantee Obligations: Bank guarantees, parent
-     guarantees, or letters of credit issued on behalf of third parties.
-   - OW Committed Capital Expenditure: Capital commitments contracted
-     for property, plant, equipment, or intangibles at year-end.
-   - OW Other Contingent Liabilities: Legal claims, tax contingencies,
-     or other unprovided contingent liabilities with disclosed exposure.
-
-2. Leave rows as "N/A" if no quantitative exposure is disclosed.
-"""
-
-
-METADATA_RULES = """## Worksheet-Specific Rules: report_metadata
-
-Extract report-level metadata from the title page, Consolidated Financial
-Statements headers, and Independent Auditor's Report:
-
-- company_name: Full legal name of the reporting entity.
-- Amounts printed in: Reporting currency and scale unit.
-- Statement Date: Fiscal period end date.
-- Months Covered: Number of months in the reporting period.
-- Audit Mthd: Audit opinion type.
-- Accountant: Name of the external audit firm.
-- Accounting Standard: Basis of preparation.
-- Stmt Type: Consolidation scope.
-"""
-
-
-WORKSHEET_RULES_MAP = {
-    "Income_Statement": INCOME_STATEMENT_RULES,
-    "Fixed_and_NonCurrent_Assets": BALANCE_SHEET_RULES,
-    "Current_Assets": BALANCE_SHEET_RULES,
-    "Net_Worth": BALANCE_SHEET_RULES,
-    "Other_Risk_Bearing_Capital": BALANCE_SHEET_RULES,
-    "Provisions": BALANCE_SHEET_RULES,
-    "Long_Term_Liabilities": BALANCE_SHEET_RULES,
-    "Current_Liabilities": BALANCE_SHEET_RULES,
-    "Off_Balance_Sheet_Liabilities": OFF_BALANCE_SHEET_RULES,
-    "report_metadata": METADATA_RULES,
-}
-
-
-def get_worksheet_rules(worksheet: str) -> str:
-    """Return worksheet-specific extraction rules."""
-    return WORKSHEET_RULES_MAP.get(worksheet, "")
+    return str(additional_rules or "").strip()
 
 
 def build_rag_recovery_user_prompt(
@@ -300,97 +124,81 @@ def build_rag_recovery_user_prompt(
     context: str,
     worksheet: str = "",
     already_extracted: str = "",
-    description: str = "",
-    additional_rules: str = "",
-    formula: str = "",
-    priority: Optional[str] = None,
-    previous_answer: str = "",
+    additional_rules: Optional[Union[str, List[str]]] = "",
 ) -> str:
-    """Build a focused recovery prompt for a single template metric."""
+    """Build a generic RAG recovery prompt using Additional Rules only."""
 
-    valid_years = [year for year in years if year is not None]
+    rules = _format_additional_rules(additional_rules)
+
+    valid_years = [
+        year for year in years
+        if year is not None
+    ]
 
     if valid_years:
         year_block = (
             f"Target fiscal years: {valid_years}. "
-            "Return one answer object per requested year."
+            "Return one answer object for each requested year."
         )
     else:
-        year_block = "Extract the most recent fiscal period available."
-
-    rules_block = get_worksheet_rules(worksheet)
-
-    metric_details = [f"Variable: {user_prompt}"]
-
-    if description:
-        metric_details.append(f"Description: {description}")
-
-    if additional_rules:
-        metric_details.append(
-            f"Template-specific additional rules: {additional_rules}"
+        year_block = (
+            "Extract the most recent fiscal period available."
         )
 
-    if formula:
-        metric_details.append(
-            f"Template formula: {formula}. This is a calculated row; "
-            "do not extract a substitute value from the report."
+    if rules:
+        additional_rules_block = (
+            "## Authoritative Additional Rules\n"
+            "Follow the following rules as the sole metric-specific "
+            "extraction and calculation instructions:\n"
+            f"{rules}\n\n"
         )
-
-    if priority is not None:
-        metric_details.append(f"Extraction priority: {priority}")
+    else:
+        additional_rules_block = (
+            "## Authoritative Additional Rules\n"
+            "No Additional Rules were supplied for this metric. "
+            "Do not use Description/Definition or other template "
+            "instructions as a substitute. Return N/A because the "
+            "metric-specific extraction criteria are unavailable.\n\n"
+        )
 
     extracted_block = (
-        f"Already extracted lines in {worksheet}:\n"
+        f"Previously extracted values in {worksheet}. "
+        "Use these only to avoid duplicate extraction where applicable:\n"
         f"{already_extracted}\n\n"
-        "Do not allocate these amounts to another metric unless the "
-        "template rules explicitly require it.\n\n"
-        if already_extracted else ""
-    )
-
-    previous_block = (
-        f"Previous extraction to verify, not to trust: {previous_answer}\n"
-        "Reassess it against the retrieved evidence. Keep it only if the "
-        "source directly supports the value.\n\n"
-        if previous_answer else ""
+        if already_extracted
+        else ""
     )
 
     return (
-        f"{year_block}\n\n"
-        f"{rules_block}\n\n"
-        "RECOVERY TASK\n"
-        "Re-examine the evidence for this one template metric. Do not "
-        "simply repeat the previous answer. Search for alternate report "
-        "labels, synonyms, note disclosures, and relevant comparative-year "
-        "columns.\n\n"
-        "METRIC DEFINITION\n"
-        + "\n".join(metric_details)
-        + "\n\n"
-        + extracted_block
-        + previous_block
-        + "EVIDENCE AND MAPPING REQUIREMENTS\n"
-        "1. Use consolidated statements and consolidated notes only "
-        "when available.\n"
-        "2. Match the requested fiscal year exactly. Do not confuse "
-        "current and comparative-year columns.\n"
-        "3. Apply the metric Description and Additional rules before "
-        "considering a label match. A similar label is not sufficient "
-        "if its accounting meaning differs.\n"
-        "4. Preserve the report's currency, unit, and scale. Do not "
-        "convert thousands or millions.\n"
-        "5. Follow the sign convention in the recovery system prompt.\n"
-        "6. Do not double count amounts already allocated to another "
-        "metric. Calculate a residual only when the template rules "
-        "explicitly define its components.\n"
-        "7. Return N/A when evidence is absent, ambiguous, narrative-only, "
-        "or does not satisfy the metric definition.\n"
-        "8. Provide the exact report line label, printed value, verbatim "
-        "supporting text, and source PDF page number.\n"
-        "9. If multiple candidate values exist, distinguish them using "
-        "their accounting meaning and fiscal-year column.\n"
-        "10. The selected value must be directly supported by the "
-        "retrieved context. Do not infer missing figures from unrelated "
-        "totals.\n\n"
-        f"Retrieved financial report context:\n{context}"
+        f"{year_block}\n"
+        f"Worksheet: {worksheet}\n\n"
+
+        "## Target Metric\n"
+        "Use the metric name only to identify the requested output row. "
+        "Ignore all Description/Definition content included in the "
+        "template information below. Do not use it to determine the "
+        "accounting meaning, source, mapping or calculation.\n\n"
+
+        f"{user_prompt}\n\n"
+
+        f"{additional_rules_block}"
+
+        "## Extraction Requirements\n"
+        "- Follow Additional Rules as the sole metric-specific authority.\n"
+        "- Do not use Description/Definition as extraction or calculation "
+        "instructions, even if included in the target metric information.\n"
+        "- Select source lines only when they satisfy Additional Rules.\n"
+        "- Every calculation must follow Additional Rules and be supported "
+        "by the retrieved source evidence.\n"
+        "- Do not guess, use unrelated proxy values or introduce "
+        "unsupported assumptions.\n"
+        "- If Additional Rules are missing or the evidence is insufficient, "
+        "return N/A.\n\n"
+
+        f"{extracted_block}"
+
+        "## Retrieved Financial Report Context\n"
+        f"{context}"
     )
 ```
 
@@ -1115,13 +923,10 @@ def _extract_metric_pass(
                 years=years,
                 context=context,
                 worksheet=worksheet,
-                description=description,
-                additional_rules=metric.get("additional_rules", ""),
-                formula=metric.get("formula", ""),
-                priority=metric.get("priority"),
                 already_extracted=_format_already_extracted(
                     answers_by_year, worksheet
                 ),
+                additional_rules=metric.get("additional_rules", ""),
             )
 
             response: MultiYearExtractionResponse = (
