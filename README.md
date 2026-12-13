@@ -1029,6 +1029,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     )
 
     metrics = _filter_test_worksheet(metrics)
+    print("Additional Rules:", metric.get("additional_rules"))
 
     if not metrics:
         latest = years[0]
