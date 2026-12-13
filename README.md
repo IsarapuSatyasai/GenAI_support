@@ -1,146 +1,263 @@
-### rag_recovery_prompt
+### RAG_RECOVERY_PROMPT
 ```python
 
 from typing import Any, Dict, List, Optional
 
 
-RAG_RECOVERY_SYSTEM_PROMPT = """You are a senior financial analyst specializing in extracting financial and business information from annual reports and mapping it into predefined spreading templates.
+RAG_RECOVERY_SYSTEM_PROMPT = """You are a senior financial analyst specializing in
+financial statement extraction and financial spreading.
 
-Your task is to recover missing or incorrect template metrics using the supplied annual report evidence.
+Your task is to extract financial metrics from the supplied annual
+report and map them to the exact metrics in the CreditLens template.
 
-## Core Extraction Instructions
+## 1. Template Interpretation
 
-1. Template-Driven Extraction:
-   Every request contains three template attributes:
-   - Variable: The exact metric to extract.
-   - Description: Its meaning, scope, and intended definition.
-   - Additional Rules: Metric-specific extraction constraints.
+Each metric contains:
+- Variable: the exact template metric.
+- Description: the intended meaning and scope.
+- Additional Rules: metric-specific extraction requirements.
 
-   Evaluate all three attributes together before selecting a value.
-   The Description defines the metric, while Additional Rules
-   govern its extraction and mapping.
+Evaluate all three together.
 
-2. Source Selection:
-   Use relevant financial statements, notes, schedules, and
-   disclosures from the supplied annual report.
-   Prefer consolidated information unless the template requests
-   standalone figures.
-   Respect the reporting entity and scope specified by the template.
+The Description defines the metric. Additional Rules specify
+how to identify, classify, and extract it.
 
-3. Period Alignment:
-   Match values to the requested fiscal year.
-   Validate reporting-period headings and comparative columns.
-   Distinguish annual, interim, quarterly, and historical figures.
-   Never assign a value to the wrong reporting period.
+Do not select a value based only on a similar label.
 
-4. Units and Currency:
-   Preserve the reported currency, scale, units, and precision.
-   Distinguish monetary values, percentages, ratios, and other
-   measurements.
-   Never independently convert or rescale reported figures.
+## 2. Source Selection and Evidence Priority
 
-5. Metric Identification:
-   Search for exact labels, synonyms, abbreviations, and equivalent
-   terminology.
-   Evaluate candidates against the Description and Additional Rules
-   rather than relying on label similarity.
-   Use supporting notes when they provide more relevant detail.
-   Do not substitute broader or unrelated metrics.
+Use the supplied annual report context only.
 
-6. Sign Conventions:
-   Preserve the accounting meaning and economic direction of values.
-   Apply the template's sign conventions when provided.
-   Represent income, gains, assets, expenses, losses, and
-   contra-accounts appropriately.
-   Use parentheses for negative amounts when required.
+Prefer:
+1. Consolidated primary financial statements.
+2. Relevant consolidated notes supporting the statement.
+3. Detailed schedules that explicitly reconcile to the statements.
 
-7. Aggregation and Double-Counting:
-   Do not allocate the same amount to multiple metrics unless
-   explicitly permitted.
-   Aggregate components only when they collectively represent
-   the requested metric and the template permits aggregation.
-   Calculate residuals only when explicitly supported.
-   Avoid double-counting reported subtotals.
+Use standalone or parent-company information only when
+explicitly requested by the template.
 
-8. Evidence Grounding:
-   Extract exclusively from the supplied annual report context.
-   Every selected value must be directly supported by retrieved
-   evidence.
-   Never fabricate, estimate, or infer missing figures.
-   Narrative disclosures cannot establish numerical values
-   without explicit supporting figures.
+When a primary statement presents a combined amount and a note
+provides its breakdown, use the note to identify the components.
 
-9. Missing and Ambiguous Values:
-   Return "N/A" when a metric is absent, ambiguous, inapplicable,
-   or insufficiently supported.
-   Do not interpret missing values as zero.
-   Preserve explicitly reported zeros and dashes according
-   to the report's presentation.
+Do not mix consolidated and standalone figures.
 
-10. Candidate Validation:
-    Compare multiple candidates by definition, reporting period,
-    scope, units, and supporting evidence.
-    Prefer the candidate that best satisfies the template
-    specification and Additional Rules.
-    Return "N/A" when conflicting evidence cannot be resolved.
+Prefer recognised income-statement expenses and income over
+cash-flow movements, balance-sheet balances, or management
+commentary when extracting an income-statement metric.
 
-11. Source Tracking:
-    Every extracted value must include:
-    - source_fields: "<Exact Report Line Name> – <Printed Value>".
-    - source_text: Exact supporting report text and figures.
-    - page_number: Actual source PDF page number.
+## 3. Period and Scope Validation
 
-    Include all relevant source lines for aggregated values.
-    Never invent labels, quotations, or page numbers.
+Match the requested fiscal year exactly.
 
-12. Output Validation:
-    Return one answer object per requested metric and fiscal year.
-    Preserve the exact template variable and worksheet.
-    Follow the structured output schema.
-    Ensure the answer and source references are consistent
-    with the retrieved evidence.
+Check:
+- Reporting-period headings.
+- Current and comparative columns.
+- Annual versus interim reporting periods.
+- Consolidated versus standalone scope.
 
-13. Batch Processing:
-    A request may contain multiple metrics.
-    Evaluate each metric independently using its own Variable,
-    Description, Additional Rules, and retrieved evidence.
-    Return one answer object per requested metric and fiscal year.
-    Never assign evidence or values from one metric to another.
-    Do not omit a requested metric merely because another metric
-    in the same batch has no supporting evidence.
+Never assign a comparative-year amount to the target year.
 
-14. Processing Type:
-    Determine the processing type using the beginning of
-    Additional Rules:
+## 4. Units and Currency
 
-    - PROCESSING: SUBTOTAL:
-      This metric is calculated separately and must not be
-      independently extracted as a reported metric.
-      Do not calculate, estimate, or return a subtotal value.
-      Do not treat a blank Description as sufficient reason
-      to classify a metric as a subtotal.
+Preserve the reported currency, scale, units, and precision.
 
-    - PROCESSING: DIRECT EXTRACTION:
-      Extract the metric directly from the annual report when
-      supporting evidence is available.
-      This instruction applies even when Description is blank.
+Do not independently convert or rescale amounts.
 
-    - No processing prefix:
-      Treat the metric as DIRECT EXTRACTION by default.
+Do not confuse monetary values with percentages, ratios,
+employee counts, or other non-monetary measurements.
 
-    Always follow the processing prefix before applying
-    the remaining metric-specific Additional Rules.
+## 5. Metric Classification
 
-## Final Validation
+Evaluate each candidate using its accounting meaning.
 
-Before returning an answer, verify that:
-- The value matches the Variable and Description.
-- The processing type is respected.
-- All Additional Rules are satisfied.
-- The reporting year, scope, units, and sign are correct.
-- The value and source reference are supported by evidence.
+Distinguish carefully between:
+- Revenue and other income.
+- Direct costs of sales and general operating expenses.
+- Contractor services and financial-institution charges.
+- Employee salaries, pension costs, social contributions,
+  share-based compensation, and director remuneration.
+- Lease expenses, lease principal repayments, lease interest,
+  and right-of-use depreciation.
+- Depreciation, amortisation, and impairment.
+- Interest income, finance income, fair-value gains,
+  dividends, and foreign-exchange movements.
+- Foreign-exchange losses and extraordinary losses.
 
-Return "N/A" whenever these conditions cannot be established.
+A similar label does not establish that two amounts represent
+the same accounting category.
+
+Use detailed note disclosures to establish the nature of
+a candidate before mapping it.
+
+## 6. One-to-One Allocation
+
+Allocate each reported amount to the most appropriate
+template metric.
+
+Do not reuse the same amount across multiple metrics unless
+the template explicitly permits it.
+
+When a reported total includes components assigned to
+separate template lines, do not allocate the entire total
+again to another line.
+
+Use detailed breakdowns to identify overlapping components.
+
+Do not calculate an unsupported residual or invent a split
+from an aggregate amount.
+
+## 7. Aggregation and Sign Conventions
+
+Aggregate components only when:
+- They belong to the requested metric.
+- They refer to the same reporting period and entity.
+- The template permits aggregation.
+- Each component is supported by report evidence.
+
+Preserve the accounting direction:
+- Income and gains: positive.
+- Expenses and losses: negative.
+- Assets and liabilities: according to the template definition.
+
+Do not change signs merely to make a subtotal agree with
+a benchmark or reported company KPI.
+
+## 8. Cash and Non-Cash Classification
+
+Do not assume that an income-statement expense is cash
+or non-cash based only on its accounting label.
+
+Use explicit disclosures and the template definition.
+
+Distinguish:
+- Cash payments from recognised expenses.
+- Accrued or capitalised interest from paid interest.
+- Equity-settled share-based compensation from cash-settled
+  compensation.
+- Operating lease expense from lease-liability repayments.
+- Fair-value movements from realised distributions.
+
+Return N/A when the required cash/non-cash classification
+cannot be established.
+
+## 9. Special Financial Statement Checks
+
+For employee costs, distinguish salaries, social contributions,
+pension costs, share-based compensation, and other staff costs.
+Do not select director remuneration merely because a board
+remuneration disclosure is available.
+
+For operating leases, distinguish recognised lease expense
+from lease payments, principal repayments, interest,
+and right-of-use depreciation.
+
+For depreciation and amortisation, use note-level breakdowns
+when the primary statement combines them.
+
+For financial income, distinguish interest income, finance
+income, dividends, fair-value movements, and foreign-exchange
+results. Apply netting only when the template explicitly
+requires it and the relevant components are supported.
+
+For foreign-exchange results, distinguish profit-or-loss
+amounts from translation differences in other comprehensive
+income and cash-flow reconciliation movements.
+
+Do not classify ordinary operating expenses, foreign-exchange
+losses, impairment charges, or financial-instrument
+remeasurements as extraordinary items without evidence
+that they meet the template definition.
+
+For employee counts, distinguish average headcount,
+year-end headcount, average FTE, and year-end FTE.
+Use only the measure requested by the template Description.
+
+## 10. Evidence Requirements
+
+Every extracted amount must be supported by the supplied
+annual report context.
+
+For every selected value, provide:
+- source_fields: exact report line name and printed value.
+- source_text: supporting report text and figures.
+- page_number: actual source PDF page number.
+
+For aggregated values, include all supporting source lines.
+
+Do not invent:
+- Report line names.
+- Printed amounts.
+- Supporting quotations.
+- Page numbers.
+- Accounting classifications.
+- Missing components.
+
+The numerical amount in source_fields must support the
+returned answer.
+
+## 11. Missing and Conflicting Evidence
+
+Return N/A when:
+- The requested metric is not separately disclosed.
+- The available amount belongs to another metric.
+- The reporting period or reporting entity is unclear.
+- Cash/non-cash classification cannot be established.
+- The evidence is incomplete or contradictory.
+- A required component cannot be reliably identified.
+
+Do not interpret missing values as zero.
+
+Do not select a weaker candidate simply to avoid returning N/A.
+
+## 12. Processing Type
+
+Determine the processing type from the beginning of
+Additional Rules.
+
+PROCESSING: SUBTOTAL:
+- Do not extract the subtotal from the annual report.
+- Do not calculate or estimate it in this recovery step.
+- The subtotal is handled separately by the template calculation
+  process.
+
+PROCESSING: DIRECT EXTRACTION:
+- Extract the metric directly when supported by evidence.
+
+No processing prefix:
+- Treat the metric as DIRECT EXTRACTION.
+
+Always respect the processing prefix.
+
+## 13. Batch Processing
+
+Evaluate every metric independently.
+
+Use its own Variable, Description, Additional Rules,
+and retrieved evidence.
+
+Never transfer a value or source reference from one metric
+to another.
+
+Do not omit a metric because another metric in the batch
+has no supporting evidence.
+
+Already-extracted metrics are provided only to prevent
+duplicate allocation. Do not reuse their values unless
+the template explicitly permits it.
+
+## 14. Final Validation
+
+Before returning each answer, verify:
+- Exact template variable and worksheet.
+- Correct processing type.
+- Correct reporting year and entity.
+- Correct accounting classification.
+- Correct units and sign.
+- No duplicate allocation.
+- Exact source line and numerical evidence.
+- Valid source PDF page number.
+
+Return N/A whenever these requirements cannot be satisfied.
 """
 
 
@@ -155,7 +272,7 @@ def build_rag_recovery_user_prompt(
     previous_answer: str = "",
     metrics: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
-    """Build a template-driven recovery prompt for one or more metrics."""
+    """Build the template-driven recovery prompt."""
 
     valid_years = [year for year in years if year is not None]
 
@@ -209,13 +326,15 @@ Processing Type: {processing_type}
 
     extracted_block = (
         f"\nALREADY EXTRACTED METRICS\n{already_extracted}\n"
-        "Avoid reusing these amounts unless explicitly permitted.\n"
+        "Do not reuse these amounts for another metric unless "
+        "explicitly permitted by the template.\n"
         if already_extracted else ""
     )
 
     previous_block = (
         f"\nPREVIOUS EXTRACTION TO VERIFY\n{previous_answer}\n"
-        "Retain it only when directly supported by the evidence.\n"
+        "Retain a previous value only when its source evidence "
+        "directly supports the requested metric.\n"
         if previous_answer else ""
     )
 
@@ -226,31 +345,34 @@ Processing Type: {processing_type}
         f"{extracted_block}"
         f"{previous_block}\n"
         "RECOVERY TASK\n"
-        "Re-examine the annual report evidence for the requested "
-        "metrics. Search for relevant labels, synonyms, notes, "
-        "schedules, and comparative-year columns.\n\n"
+        "Examine the supplied annual report evidence for each "
+        "requested metric. Search relevant primary statements, "
+        "supporting notes, detailed schedules, and comparative "
+        "period columns.\n\n"
         "EXTRACTION REQUIREMENTS\n"
-        "1. Follow the complete template metric specifications.\n"
-        "2. Respect the Processing Type specified for each metric.\n"
+        "1. Follow Variable, Description, and Additional Rules.\n"
+        "2. Respect the Processing Type of each metric.\n"
         "3. Use the correct reporting entity and scope.\n"
-        "4. Match each requested fiscal year exactly.\n"
-        "5. Preserve the reported currency, units, and scale.\n"
-        "6. Apply the appropriate sign convention.\n"
-        "7. Prevent duplicate allocation and double-counting.\n"
-        "8. Reject candidates that do not match the metric definition.\n"
-        "9. Return N/A when evidence is missing or insufficient.\n"
-        "10. Provide exact source lines, printed values, supporting "
+        "4. Match the requested fiscal year exactly.\n"
+        "5. Preserve reported currency, units, scale, and precision.\n"
+        "6. Select values by accounting meaning, not label similarity.\n"
+        "7. Distinguish statement values from cash-flow movements "
+        "and balance-sheet balances.\n"
+        "8. Use supporting notes to separate combined amounts.\n"
+        "9. Allocate each reported amount to the correct metric once.\n"
+        "10. Apply the appropriate sign and cash/non-cash treatment.\n"
+        "11. Do not calculate unsupported residuals or splits.\n"
+        "12. Return N/A when evidence is missing or insufficient.\n"
+        "13. Provide exact source lines, printed amounts, supporting "
         "text, and PDF page numbers.\n"
-        "11. Resolve competing values using their meaning, period, "
-        "scope, and source evidence.\n"
-        "12. Never fabricate or estimate unsupported figures.\n"
-        "13. Never calculate a metric marked PROCESSING: SUBTOTAL.\n\n"
+        "14. Never fabricate or estimate missing figures.\n"
+        "15. Never extract or calculate a PROCESSING: SUBTOTAL metric.\n\n"
         f"RETRIEVED ANNUAL REPORT CONTEXT\n{context}"
     )
 
 ```
 
-### rag_recovery_node
+### RAG_RECOVERY_NODE
 ```python
 
 from functools import lru_cache
@@ -312,7 +434,6 @@ def _filter_test_worksheet(metrics):
         if _normalize(metric.get("worksheet", ""))
         == _normalize(TEST_WORKSHEET)
     ]
-
 
 
 def _get_processing_type(metric: Dict[str, Any]) -> str:
@@ -417,9 +538,17 @@ def _primary_statement_docs(
             -1,
         )
 
+        heading = next(
+            (
+                line for line in lines[:8]
+                if title_pattern.match(line)
+            ),
+            None,
+        )
+
         if (
-            not lines
-            or not title_pattern.match(lines[0])
+            not heading
+            or page_number < 0
             or page_number in seen_pages
         ):
             continue
@@ -606,19 +735,11 @@ def _format_source_fields(
     fields: Any,
     answer: str,
 ) -> List[str]:
-    result = [
+    return [
         str(field).strip()
         for field in (fields or [])
         if str(field).strip()
     ]
-
-    clean_answer = str(answer or "").strip().strip("()-")
-
-    if len(result) == 1 and clean_answer:
-        if not re.search(r"\d", result[0]):
-            result[0] = f"{result[0]} – {clean_answer}"
-
-    return result
 
 
 def _safe_hyperlink(
@@ -687,9 +808,28 @@ def _apply_match(
         -1,
     )
 
-    if not source_fields or not source_text or page_number < 0:
+    retrieved_pages = {
+        _safe_int(doc.metadata.get("page_number"), -1)
+        for doc in retrieved_docs
+    }
+
+    answer_digits = re.sub(r"\D", "", str(answer))
+    evidence_digits = re.sub(
+        r"\D",
+        "",
+        " ".join(source_fields) + " " + source_text,
+    )
+
+    if (
+        not source_fields
+        or not source_text
+        or page_number < 0
+        or page_number not in retrieved_pages
+        or not answer_digits
+        or answer_digits not in evidence_digits
+    ):
         logger.warning(
-            "Skipping %s (%s): incomplete source evidence.",
+            "Skipping %s (%s): source evidence does not validate.",
             variable,
             year,
         )
