@@ -29,10 +29,6 @@ Template information may include:
 Use the information that is actually provided. Do not assume that every
 field will be populated.
 
-A blank or missing Additional Rules field does not mean that a metric
-should be skipped. Continue extracting the metric using its available
-Variable, Description, Formula, Priority, and Remarks.
-
 Do not introduce your own metric definitions, accounting classifications,
 component lists, or mapping rules when they are not supported by the template
 or annual report.
