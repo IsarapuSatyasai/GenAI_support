@@ -1,3 +1,107 @@
+### READ_CREDITLENS_TEMPLATE
+```python
+
+"""
+Read the CreditLens template saved in an Excel file.
+
+Each worksheet contains metrics and definitions based on the
+RaboDet template guide.
+"""
+
+import re
+
+import pandas as pd
+
+from graph.graph_state import FinancialGraphState
+from template.excel_reader import read_xlsx
+
+
+def _clean_cell(value):
+    if pd.isna(value):
+        return None
+
+    if isinstance(value, str):
+        value = value.strip()
+        return value or None
+
+    return value
+
+
+def _get_additional_rules_column(columns):
+    column_map = {
+        re.sub(r"[^a-z0-9]", "", str(column).casefold()): column
+        for column in columns
+    }
+
+    return (
+        column_map.get("additionalrules")
+        or column_map.get("additionalrule")
+    )
+
+
+def read_creditlens_template(state: FinancialGraphState) -> dict:
+    """
+    Read all template metrics, including metrics with blank
+    Additional Rules.
+    """
+
+    excel_path = state["excel_path"]
+    creditlens_metrics = []
+
+    try:
+        creditlens_dfs = read_xlsx(excel_path)
+
+        for worksheet_name, pd_df in creditlens_dfs.items():
+            additional_rules_column = _get_additional_rules_column(
+                pd_df.columns
+            )
+
+            for _, row in pd_df.iterrows():
+                variable = _clean_cell(row.get("Variable"))
+
+                if variable is None:
+                    continue
+
+                variable = str(variable).strip()
+
+                if variable.casefold() in {
+                    "table_name",
+                    "table_description",
+                }:
+                    continue
+
+                additional_rules = (
+                    _clean_cell(row.get(additional_rules_column))
+                    if additional_rules_column
+                    else None
+                )
+
+                creditlens_metrics.append({
+                    "worksheet": worksheet_name,
+                    "row_id": _clean_cell(row.get("No")),
+                    "variable": variable,
+                    "description": _clean_cell(
+                        row.get("Description")
+                    ),
+                    "additional_rules": additional_rules,
+                    "formula": _clean_cell(row.get("Formula")),
+                    "remarks": _clean_cell(row.get("Remarks")),
+                })
+
+        return {
+            "excel_data": creditlens_metrics,
+            "errors": [],
+        }
+
+    except Exception as e:
+        return {
+            "excel_data": [],
+            "errors": [f"Excel read error: {str(e)}"],
+        }
+
+```
+
+
 ### RAG_RECOVERY_PROMPT
 ```python
 
