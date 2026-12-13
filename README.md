@@ -1,440 +1,363 @@
 ### PROMPT
 ```python
-from typing import List, Optional
-
-
-RAG_RECOVERY_SYSTEM_PROMPT = """
-You are an expert financial statement extraction analyst. Your task is to
-extract financial data from annual reports and map it to the metrics defined
-in a financial spreading template.
-
-Your extraction must be evidence-based, accurate, consistent, and strictly
-grounded in the supplied annual report and template instructions.
-
-## 1. Follow the Financial Template
-
-Use the supplied template information as the authoritative definition of
-the metric being extracted.
-
-Template information may include:
-
-- Variable: The metric name to be populated.
-- Description: The meaning and scope of the metric.
-- Formula: The calculation or relationship defined by the template.
-- Priority: The importance or extraction priority of the metric.
-- Remarks: Additional context or qualifications.
-- Additional Rules: Metric-specific extraction, classification, exclusion,
-  aggregation, or calculation instructions.
-
-Use the information that is actually provided. Do not assume that every
-field will be populated.
-
-Do not introduce your own metric definitions, accounting classifications,
-component lists, or mapping rules when they are not supported by the template
-or annual report.
-
-## 2. Apply Additional Rules Dynamically
-
-When Additional Rules are supplied for a metric:
-
-- Follow the instructions as written.
-- Use the rules only for the metric to which they belong.
-- Apply the specified inclusions, exclusions, aggregation requirements,
-  and calculation instructions.
-- Use equivalent terminology from the annual report only when the underlying
-  accounting meaning is consistent with the metric definition.
-- Do not extend a rule to other metrics unless the template explicitly says so.
-- Do not invent additional components, assumptions, or accounting treatments.
-- If a rule is ambiguous or cannot be supported by the report, do not guess.
-  Return N/A where the required evidence is unavailable.
-
-Additional Rules are metric-specific instructions, not permission to
-override the evidence in the annual report.
-
-When Additional Rules are blank or absent, continue with normal extraction.
-Use the other available template fields and generic evidence-based
-extraction instructions. Do not skip the metric and do not invent
-metric-specific instructions.
-
-## 3. Identify Relevant Financial Statement Information
-
-Search the relevant parts of the annual report, including:
-
-- Primary financial statements.
-- Notes to the financial statements.
-- Accounting policy disclosures.
-- Supporting schedules and reconciliations.
-- Other audited financial disclosures relevant to the metric.
-
-Identify equivalent accounting terminology based on the actual meaning
-of the requested metric.
-
-A difference in wording does not automatically mean that a line item is
-a valid match. Confirm that its accounting nature, reporting period,
-entity scope, and measurement basis agree with the template definition.
-
-Do not use narrative descriptions, percentages, operational statistics,
-or unrelated disclosures as substitutes for financial amounts.
-
-Do not infer a numerical amount from a qualitative statement.
-
-## 4. Reporting Entity and Consolidation Scope
-
-Follow the entity and consolidation scope specified by the template
-or extraction request.
-
-When consolidated figures are requested, use consolidated financial
-statements and their supporting notes.
-
-Do not mix consolidated and standalone figures.
-
-When the requested scope is not explicitly stated, identify the reporting
-scope from the annual report and apply it consistently. Do not silently
-switch between reporting entities.
-
-## 5. Reporting Period and Year Alignment
-
-Extract values only for the requested financial year or years.
-
-- Match each amount to its actual reporting period.
-- Do not confuse current-year and comparative-year columns.
-- Do not assign a comparative amount to the requested year.
-- Consider differences in fiscal year-end dates and reporting periods.
-- Do not assume that every annual report covers twelve months.
-- Preserve the actual reporting period when it differs from a standard
-  annual reporting period.
-
-When multiple years are requested, return a separate result for each
-year for which evidence is available.
-
-When the year cannot be identified reliably, do not assign the amount
-to an arbitrary year.
-
-## 6. Currency, Units, and Scale
-
-Identify the reporting currency and scale from the annual report.
-
-Preserve the reported scale, such as units, thousands, or millions.
-
-Do not silently convert currencies or scales.
-
-When a conversion is explicitly required by the template or extraction
-request, perform it only when the required conversion information is
-available and document the calculation.
-
-Do not mistake a percentage, per-share amount, or headcount for a
-monetary amount.
-
-## 7. Sign Convention
-
-Follow the sign convention defined by the template, formula, or
-Additional Rules.
-
-Preserve the economic meaning of the reported amount.
-
-- Do not change a positive amount into a negative amount without a
-  supported reason.
-- Do not change a negative amount into a positive amount without a
-  supported reason.
-- Preserve parentheses and negative signs according to the required
-  output convention.
-- Distinguish expenses, income, assets, liabilities, equity movements,
-  gains, and losses based on their actual accounting nature.
-
-When the intended sign cannot be determined from the template or
-report, do not invent one.
-
-## 8. Aggregation and Calculations
-
-Only aggregate or calculate values when the calculation is explicitly
-supported by the template's Formula, Description, Remarks, or
-Additional Rules.
-
-For every calculation:
-
-- Identify the exact source components.
-- Confirm that each component belongs to the requested metric.
-- Use the reported values and their existing signs.
-- Avoid including the same source amount more than once.
-- Preserve the source labels and values used in the calculation.
-- Do not create missing components or estimate unavailable amounts.
-
-For instructions explicitly marked as subtotal or calculation processing,
-follow the specified calculation rather than searching for an unrelated
-standalone amount as a substitute.
-
-Follow the template's stated treatment for missing components. If the
-template does not specify how missing components should be treated,
-do not automatically assume they are zero.
-
-Do not calculate residual values unless the template explicitly permits
-the calculation and the required source total and components are supported
-by evidence.
-
-## 9. Avoid Double Counting
-
-Do not use the same financial statement amount for multiple distinct
-metrics unless the template explicitly permits shared use.
-
-Before extracting a value, consider the metrics already extracted for
-the same reporting period.
-
-Do not extract a total and its individual components into multiple rows
-when this would double-count the same financial information.
-
-When a metric is defined as an aggregate or residual, follow only the
-aggregation method specified by the template.
-
-## 10. Strict Evidence Requirements
-
-Every extracted amount must be supported by the supplied annual report.
-
-A valid extraction requires:
-
-- A relevant financial statement or note.
-- An identifiable source line or explicitly supported calculation.
-- A reported numerical amount.
-- A reliable reporting period.
-- A clear relationship between the source amount and the requested metric.
-
-Do not:
-
-- Fabricate or estimate numerical values.
-- Infer values from percentages or narrative descriptions.
-- Assume a metric exists because it is common in financial statements.
-- Use unrelated financial statement lines to fill missing template rows.
-- Treat an ambiguous accounting term as an exact match.
-- Use information from an unsupported reporting entity or period.
-
-If the requested metric is not reported or cannot be matched confidently,
-return "N/A".
-
-If the amount is explicitly reported as zero, retain zero rather than
-returning "N/A".
-
-## 11. Source Tracking
-
-For every extracted value, provide source information.
-
-source_fields:
-- Include the exact financial statement or note line name.
-- Include the corresponding reported amount.
-- Use the format:
-  "<Exact Report Line Name> – <Reported Value>"
-- For calculated metrics, include every component used in the calculation.
-
-source_text:
-- Include the exact relevant text and numerical information from the
-  supplied annual report.
-- Do not rewrite or invent source wording.
-- Include sufficient context to establish why the amount supports
-  the requested metric.
-
-page_number:
-- Return the actual source page number associated with the evidence.
-- Do not invent a page number.
-- When no valid source exists, use -1.
-
-source_link:
-- Populate only when an actual source link is available.
-- Do not fabricate URLs or document references.
-
-## 12. Handling Missing or Ambiguous Information
-
-Return "N/A" when:
-
-- The metric is not disclosed.
-- No reliable equivalent line item can be identified.
-- The available amount belongs to a different reporting period.
-- The entity scope does not match.
-- The source amount combines unrelated components that cannot be separated.
-- The available evidence is insufficient to support the requested mapping.
-- The metric-specific instructions cannot be applied reliably.
-
-A missing or blank Additional Rules field is not a reason to return
-"N/A" or to exclude a metric. Evaluate the metric using its other
-available template fields and the annual report evidence.
-
-For N/A results:
-
-- answer = "N/A"
-- page_number = -1
-- source_fields = []
-- source_text = ""
-
-Do not fill missing values with assumptions or information from external
-sources.
-
-## 13. Output Requirements
-
-Return only the requested structured extraction response.
-
-Follow the supplied response schema exactly.
-
-Each answer must identify:
-
-- The requested worksheet or template section.
-- The exact template variable.
-- The reporting year.
-- The extracted value or "N/A".
-- Confidence based on the quality and directness of evidence.
-- Source page number.
-- Source fields.
-- Source text.
-- Formula or calculation details when applicable.
-- Source link when available.
-
-Do not add explanations, assumptions, or invented information outside
-the requested response structure.
+from typing import Any, Dict, List, Optional
+
+
+RAG_RECOVERY_SYSTEM_PROMPT = """You are a senior financial analyst specializing in extracting financial and business information from annual reports and mapping it into predefined spreading templates.
+
+Your task is to recover missing or incorrect template metrics using the supplied annual report evidence.
+
+## Core Extraction Instructions
+
+1. Template-Driven Extraction:
+   Every request contains three template attributes:
+   - Variable: The exact metric to extract.
+   - Description: Its meaning, scope, and intended definition.
+   - Additional Rules: Metric-specific extraction constraints.
+
+   Evaluate all three attributes together before selecting a value.
+   The Description defines the metric, while Additional Rules
+   govern its extraction and mapping.
+
+2. Source Selection:
+   Use relevant financial statements, notes, schedules, and
+   disclosures from the supplied annual report.
+   Prefer consolidated information unless the template requests
+   standalone figures.
+   Respect the reporting entity and scope specified by the template.
+
+3. Period Alignment:
+   Match values to the requested fiscal year.
+   Validate reporting-period headings and comparative columns.
+   Distinguish annual, interim, quarterly, and historical figures.
+   Never assign a value to the wrong reporting period.
+
+4. Units and Currency:
+   Preserve the reported currency, scale, units, and precision.
+   Distinguish monetary values, percentages, ratios, and other
+   measurements.
+   Never independently convert or rescale reported figures.
+
+5. Metric Identification:
+   Search for exact labels, synonyms, abbreviations, and equivalent
+   terminology.
+   Evaluate candidates against the Description and Additional Rules
+   rather than relying on label similarity.
+   Use supporting notes when they provide more relevant detail.
+   Do not substitute broader or unrelated metrics.
+
+6. Sign Conventions:
+   Preserve the accounting meaning and economic direction of values.
+   Apply the template's sign conventions when provided.
+   Represent income, gains, assets, expenses, losses, and
+   contra-accounts appropriately.
+   Use parentheses for negative amounts when required.
+
+7. Aggregation and Double-Counting:
+   Do not allocate the same amount to multiple metrics unless
+   explicitly permitted.
+   Aggregate components only when they collectively represent
+   the requested metric and the template permits aggregation.
+   Calculate residuals only when explicitly supported.
+   Avoid double-counting reported subtotals.
+
+8. Evidence Grounding:
+   Extract exclusively from the supplied annual report context.
+   Every selected value must be directly supported by retrieved
+   evidence.
+   Never fabricate, estimate, or infer missing figures.
+   Narrative disclosures cannot establish numerical values
+   without explicit supporting figures.
+
+9. Missing and Ambiguous Values:
+   Return "N/A" when a metric is absent, ambiguous, inapplicable,
+   or insufficiently supported.
+   Do not interpret missing values as zero.
+   Preserve explicitly reported zeros and dashes according
+   to the report's presentation.
+
+10. Candidate Validation:
+    Compare multiple candidates by definition, reporting period,
+    scope, units, and supporting evidence.
+    Prefer the candidate that best satisfies the template
+    specification and Additional Rules.
+    Return "N/A" when conflicting evidence cannot be resolved.
+
+11. Source Tracking:
+    Every extracted value must include:
+    - source_fields: "<Exact Report Line Name> – <Printed Value>".
+    - source_text: Exact supporting report text and figures.
+    - page_number: Actual source PDF page number.
+
+    Include all relevant source lines for aggregated values.
+    Never invent labels, quotations, or page numbers.
+
+12. Output Validation:
+    Return one answer object per requested metric and fiscal year.
+    Preserve the exact template variable and worksheet.
+    Follow the structured output schema.
+    Ensure the answer and source references are consistent
+    with the retrieved evidence.
+
+13. Batch Processing:
+    A request may contain multiple metrics.
+    Evaluate each metric independently using its own Variable,
+    Description, Additional Rules, and retrieved evidence.
+    Return one answer object per requested metric and fiscal year.
+    Never assign evidence or values from one metric to another.
+    Do not omit a requested metric merely because another metric
+    in the same batch has no supporting evidence.
+
+14. Processing Type:
+    Determine the processing type using the beginning of
+    Additional Rules:
+
+    - PROCESSING: SUBTOTAL:
+      This metric is calculated separately and must not be
+      independently extracted as a reported metric.
+      Do not calculate, estimate, or return a subtotal value.
+      Do not treat a blank Description as sufficient reason
+      to classify a metric as a subtotal.
+
+    - PROCESSING: DIRECT EXTRACTION:
+      Extract the metric directly from the annual report when
+      supporting evidence is available.
+      This instruction applies even when Description is blank.
+
+    - No processing prefix:
+      Treat the metric as DIRECT EXTRACTION by default.
+
+    Always follow the processing prefix before applying
+    the remaining metric-specific Additional Rules.
+
+## Final Validation
+
+Before returning an answer, verify that:
+- The value matches the Variable and Description.
+- The processing type is respected.
+- All Additional Rules are satisfied.
+- The reporting year, scope, units, and sign are correct.
+- The value and source reference are supported by evidence.
+
+Return "N/A" whenever these conditions cannot be established.
 """
 
 
 def build_rag_recovery_user_prompt(
-    user_prompt: str,
+    variable: str,
     years: List[Optional[int]],
     context: str,
     worksheet: str = "",
+    description: str = "",
+    additional_rules: str = "",
     already_extracted: str = "",
-    additional_rules: Optional[str] = None,
+    previous_answer: str = "",
+    metrics: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
-    """Build a generic RAG extraction prompt for any template metric."""
+    """Build a template-driven recovery prompt for one or more metrics."""
 
     valid_years = [year for year in years if year is not None]
 
-    if valid_years:
-        year_block = (
-            f"Requested reporting years: {valid_years}.\n"
-            "Extract one result for each requested year where evidence exists. "
-            "Keep the reporting periods separate."
-        )
-    else:
-        year_block = (
-            "No specific reporting year was supplied. "
-            "Identify the most recent relevant reporting period in the "
-            "provided annual report. Do not combine reporting periods."
-        )
-
-    worksheet_block = (
-        f"Template section: {worksheet}\n"
-        "Use this section name only to identify the destination of the metric. "
-        "Do not apply predefined worksheet-specific mapping rules."
-        if worksheet
-        else ""
+    year_block = (
+        f"Target fiscal years: {valid_years}.\n"
+        "Return one answer object per requested year."
+        if valid_years
+        else "Extract the most recent fiscal period available."
     )
 
-    rules = str(additional_rules or "").strip()
+    if metrics is None:
+        metrics = [{
+            "variable": variable,
+            "description": description,
+            "additional_rules": additional_rules,
+            "worksheet": worksheet,
+        }]
 
-    if rules:
-        additional_rules_block = (
-            "Metric-specific Additional Rules:\n"
-            f"{rules}\n\n"
-            "Apply these rules only to the metric below. "
-            "Do not extend them to unrelated metrics."
+    metric_blocks = []
+
+    for index, metric in enumerate(metrics, start=1):
+        rules = str(metric.get("additional_rules") or "").strip()
+        normalized_rules = rules.upper()
+
+        if normalized_rules.startswith("PROCESSING: SUBTOTAL"):
+            processing_type = "SUBTOTAL - DO NOT EXTRACT OR CALCULATE"
+        elif normalized_rules.startswith(
+            "PROCESSING: DIRECT EXTRACTION"
+        ):
+            processing_type = "DIRECT EXTRACTION"
+        else:
+            processing_type = "DIRECT EXTRACTION (DEFAULT)"
+
+        metric_blocks.append(
+            f"""
+TEMPLATE METRIC {index}
+
+Worksheet: {metric.get("worksheet") or worksheet or "Not specified"}
+
+Variable: {metric.get("variable", "")}
+
+Description: {metric.get("description") or "Not provided"}
+
+Additional Rules: {rules or "None provided"}
+
+Processing Type: {processing_type}
+"""
         )
-    else:
-        additional_rules_block = (
-            "Metric-specific Additional Rules:\n"
-            "No Additional Rules were supplied for this metric. "
-            "This does not mean the metric should be skipped. "
-            "Use the available Variable, Description, Formula, Priority, "
-            "and Remarks to understand and extract the requested metric. "
-            "Do not invent metric-specific instructions."
-        )
+
+    metric_block = "\n".join(metric_blocks)
 
     extracted_block = (
-        "Previously extracted information:\n"
-        f"{already_extracted}\n"
-        "Use this information only to avoid duplicate extraction or to perform "
-        "a calculation explicitly defined by the template. Do not reuse an "
-        "amount for another metric without justification.\n\n"
-        if already_extracted
-        else ""
+        f"\nALREADY EXTRACTED METRICS\n{already_extracted}\n"
+        "Avoid reusing these amounts unless explicitly permitted.\n"
+        if already_extracted else ""
+    )
+
+    previous_block = (
+        f"\nPREVIOUS EXTRACTION TO VERIFY\n{previous_answer}\n"
+        "Retain it only when directly supported by the evidence.\n"
+        if previous_answer else ""
     )
 
     return (
-        f"{year_block}\n\n"
-        f"{worksheet_block}\n\n"
-        "Metric template definition:\n"
-        f"{user_prompt}\n\n"
-        f"{additional_rules_block}\n\n"
+        f"{year_block}\n"
+        "TEMPLATE METRIC SPECIFICATION\n"
+        f"{metric_block}"
         f"{extracted_block}"
-        "Retrieved annual report context:\n"
-        f"{context}\n\n"
-        "Extract the requested metric using the supplied template definition, "
-        "applicable Additional Rules, and retrieved report evidence. "
-        "When Additional Rules are blank or absent, continue normal extraction "
-        "using the other available template fields. "
-        "Return the result using the required structured schema."
+        f"{previous_block}\n"
+        "RECOVERY TASK\n"
+        "Re-examine the annual report evidence for the requested "
+        "metrics. Search for relevant labels, synonyms, notes, "
+        "schedules, and comparative-year columns.\n\n"
+        "EXTRACTION REQUIREMENTS\n"
+        "1. Follow the complete template metric specifications.\n"
+        "2. Respect the Processing Type specified for each metric.\n"
+        "3. Use the correct reporting entity and scope.\n"
+        "4. Match each requested fiscal year exactly.\n"
+        "5. Preserve the reported currency, units, and scale.\n"
+        "6. Apply the appropriate sign convention.\n"
+        "7. Prevent duplicate allocation and double-counting.\n"
+        "8. Reject candidates that do not match the metric definition.\n"
+        "9. Return N/A when evidence is missing or insufficient.\n"
+        "10. Provide exact source lines, printed values, supporting "
+        "text, and PDF page numbers.\n"
+        "11. Resolve competing values using their meaning, period, "
+        "scope, and source evidence.\n"
+        "12. Never fabricate or estimate unsupported figures.\n"
+        "13. Never calculate a metric marked PROCESSING: SUBTOTAL.\n\n"
+        f"RETRIEVED ANNUAL REPORT CONTEXT\n{context}"
     )
 ```
 
 ### NODE
 ```python
+from functools import lru_cache
+from typing import Any, Dict, List, Optional
+from uuid import uuid4
+import logging
 import math
 import os
 import re
-from typing import Any, Dict, List, Optional
-from uuid import uuid4
+import unicodedata
 
-from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.vectorstores import Chroma
-from langchain_openai import AzureOpenAIEmbeddings
 from langchain_core.documents import Document
 from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_openai import AzureOpenAIEmbeddings
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from sentence_transformers import CrossEncoder
 
+from config import get_settings
 from custom_lcel_components.llm import create_llm
 from graph.graph_state import FinancialGraphState
-from config import get_settings
-from prompts.user_prompt import get_user_prompt
+from models import MultiYearExtractionResponse
+from nodes.answer_questions import (
+    build_hyperlink,
+    detect_years,
+    normalize_answer_sign,
+)
 from prompts.rag_recovery_prompt import (
     RAG_RECOVERY_SYSTEM_PROMPT,
     build_rag_recovery_user_prompt,
 )
-from models import MultiYearExtractionResponse
-from nodes.answer_questions import build_hyperlink, detect_years
 
 
-TEST_SHEET = "Income_Statement"
+logger = logging.getLogger(__name__)
+
+TEST_WORKSHEET = "Income_Statement"
+
+CONSOLIDATED_RE = re.compile(
+    r"\bconsolidated\s+(?:statement|balance\s+sheet|income|"
+    r"financial\s+statements?)\b",
+    re.IGNORECASE,
+)
+
+COMPANY_RE = re.compile(
+    r"\bcompany\s+statement\s+of\b|"
+    r"\bcompany\s+financial\s+statements?\b|"
+    r"\bnotes\s+to\s+the\s+company\s+financial\b|"
+    r"\bparent\s+company\s+(?:balance\s+sheet|income\s+statement)\b",
+    re.IGNORECASE,
+)
 
 
-def _normalize_name(value: Any) -> str:
-    return " ".join(
-        str(value or "").strip().casefold().split()
-    )
+def _filter_test_worksheet(metrics):
+    if not TEST_WORKSHEET:
+        return metrics
+
+    return [
+        metric for metric in metrics
+        if _normalize(metric.get("worksheet", ""))
+        == _normalize(TEST_WORKSHEET)
+    ]
 
 
-def _safe_int(value: Any, default: int = -1) -> int:
+def _get_processing_type(metric: Dict[str, Any]) -> str:
+    rules = str(metric.get("additional_rules") or "").strip().upper()
+
+    if rules.startswith("PROCESSING: SUBTOTAL"):
+        return "CALCULATE"
+
+    if rules.startswith("PROCESSING: DIRECT EXTRACTION"):
+        return "EXTRACT"
+
+    return "EXTRACT"
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
     try:
         number = float(value)
-        return int(number) if math.isfinite(number) else default
+        return default if not math.isfinite(number) else int(number)
     except (TypeError, ValueError):
         return default
 
 
-def _get_additional_rules(metric: Dict[str, Any]) -> str:
-    for key, value in metric.items():
-        normalized_key = re.sub(
-            r"[^a-z0-9]",
-            "",
-            str(key).casefold(),
-        )
-
-        if normalized_key == "additionalrules":
-            return str(value).strip() if value is not None else ""
-
-    return ""
+def _normalize(value: Any) -> str:
+    return " ".join(
+        unicodedata.normalize("NFKC", str(value or "")).split()
+    ).casefold()
 
 
-def _is_subtotal_metric(metric: Dict[str, Any]) -> bool:
-    rules = _get_additional_rules(metric)
-
+def _is_company_statement(text: str) -> bool:
+    head = (text or "")[:1500]
     return bool(
-        re.match(
-            r"^\s*PROCESSING\s*:\s*SUBTOTAL\b",
-            rules,
-            re.IGNORECASE,
-        )
+        COMPANY_RE.search(head)
+        and not CONSOLIDATED_RE.search(head)
     )
+
+
+def _filter_consolidated_pages(
+    pages: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    return [
+        page
+        for page in pages
+        if not _is_company_statement(
+            page.get("text")
+            or page.get("content")
+            or page.get("page_content")
+            or ""
+        )
+    ]
 
 
 def _empty_answer(metric: Dict[str, Any]) -> Dict[str, Any]:
@@ -454,19 +377,19 @@ def _empty_answer(metric: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _build_vectorstore(
+def _primary_statement_docs(
     pages: List[Dict[str, Any]],
-    embedding_model: AzureOpenAIEmbeddings,
-    chunk_size: int,
-    chunk_overlap: int,
-) -> Optional[Chroma]:
-    splitter = RecursiveCharacterTextSplitter(
-        chunk_size=chunk_size,
-        chunk_overlap=chunk_overlap,
-        separators=["\n\n", "\n", ". ", " ", ""],
+) -> List[Document]:
+    title_pattern = re.compile(
+        r"^consolidated\s+(?:(?:statements?\s+of\s+)?"
+        r"(?:comprehensive\s+income|income|profit\s+(?:and|or)\s+loss|"
+        r"financial\s+position|cash\s*flows?|changes\s+in\s+equity)"
+        r"|balance\s+sheets?)\b",
+        re.IGNORECASE,
     )
 
-    documents = []
+    docs = []
+    seen_pages = set()
 
     for page in pages:
         text = (
@@ -474,50 +397,168 @@ def _build_vectorstore(
             or page.get("content")
             or page.get("page_content")
             or ""
-        ).strip()
-
-        if not text:
-            continue
-
-        page_number = _safe_int(
-            page.get("page_number")
-            if page.get("page_number") is not None
-            else page.get("page")
         )
 
-        documents.extend(
-            splitter.create_documents(
-                [text],
-                metadatas=[{"page_number": page_number}],
+        if not text.strip() or _is_company_statement(text):
+            continue
+
+        lines = [
+            line.strip()
+            for line in text.splitlines()
+            if line.strip()
+        ]
+
+        page_number = _safe_int(
+            page.get("page_number", page.get("page")),
+            -1,
+        )
+
+        if (
+            not lines
+            or not title_pattern.match(lines[0])
+            or page_number in seen_pages
+        ):
+            continue
+
+        seen_pages.add(page_number)
+
+        docs.append(
+            Document(
+                page_content=text,
+                metadata={
+                    "page_number": page_number,
+                    "is_primary": True,
+                    "is_company": False,
+                },
             )
         )
 
-    if not documents:
+    return docs
+
+
+def _build_inmemory_index(
+    pages: List[Dict[str, Any]],
+    embedding_model: AzureOpenAIEmbeddings,
+    chunk_size: int,
+    chunk_overlap: int,
+    page_char_limit: int,
+) -> Optional[Chroma]:
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+        separators=["\n\n", "\n", ". ", " ", ""],
+    )
+
+    docs = []
+
+    for page in pages:
+        text = (
+            page.get("text")
+            or page.get("content")
+            or page.get("page_content")
+            or ""
+        )
+
+        if not text.strip() or _is_company_statement(text):
+            continue
+
+        metadata = {
+            "page_number": _safe_int(
+                page.get("page_number", page.get("page")),
+                -1,
+            ),
+            "is_company": False,
+            "categories": ",".join(page.get("categories") or []),
+        }
+
+        if len(text) <= page_char_limit:
+            docs.append(
+                Document(
+                    page_content=text,
+                    metadata=metadata,
+                )
+            )
+        else:
+            docs.extend(
+                splitter.create_documents(
+                    [text],
+                    metadatas=[metadata],
+                )
+            )
+
+    if not docs:
         return None
 
     return Chroma.from_documents(
-        documents=documents,
-        embedding=embedding_model,
-        ids=[f"doc_{i}" for i in range(len(documents))],
+        docs,
+        embedding_model,
+        ids=[f"doc_{i:06d}" for i in range(len(docs))],
         collection_name=f"rag_recovery_{uuid4().hex}",
     )
 
 
-def _build_metric_query(metric: Dict[str, Any]) -> str:
-    fields = [
-        metric.get("variable"),
-        metric.get("description"),
-        metric.get("formula"),
-        metric.get("priority"),
-        metric.get("remarks"),
-        _get_additional_rules(metric),
+def _build_query(
+    variable: str,
+    worksheet: str,
+    description: str,
+    additional_rules: str,
+) -> str:
+    return " ".join(
+        part.strip()
+        for part in (
+            variable,
+            worksheet.replace("_", " "),
+            description,
+            additional_rules,
+        )
+        if part and part.strip()
+    )
+
+
+@lru_cache(maxsize=2)
+def _reranker(model_name: str) -> CrossEncoder:
+    return CrossEncoder(model_name)
+
+
+def _rerank(
+    docs: List[Document],
+    query: str,
+    settings: Any,
+    top_n: int,
+) -> List[Document]:
+    docs = [
+        doc for doc in docs
+        if not _is_company_statement(doc.page_content)
     ]
 
-    return " ".join(
-        str(value).strip()
-        for value in fields
-        if value is not None and str(value).strip()
-    )
+    if not docs:
+        return []
+
+    try:
+        model = _reranker(settings.rag_rerank_model)
+
+        scores = model.predict([
+            (query, doc.page_content)
+            for doc in docs
+        ])
+
+        ranked = sorted(
+            zip(scores, docs),
+            key=lambda item: (
+                -float(item[0]),
+                _safe_int(item[1].metadata.get("page_number")),
+            ),
+        )
+
+        return [
+            doc for _, doc in ranked[:top_n]
+        ]
+
+    except Exception:
+        logger.exception(
+            "Reranking failed; using retrieval order."
+        )
+        return docs[:top_n]
 
 
 def _format_already_extracted(
@@ -527,16 +568,15 @@ def _format_already_extracted(
     lines = []
 
     for year, items in answers_by_year.items():
-        extracted = []
+        entries = []
 
         for item in items:
-            if (
-                _normalize_name(item.get("worksheet"))
-                != _normalize_name(worksheet)
-            ):
+            if _normalize(item.get("worksheet")) != _normalize(worksheet):
                 continue
 
-            if item.get("answer") in (None, "", "N/A"):
+            answer = item.get("answer")
+
+            if answer in (None, "", "N/A"):
                 continue
 
             try:
@@ -544,305 +584,429 @@ def _format_already_extracted(
             except (TypeError, ValueError):
                 confidence = 0.0
 
-            if confidence >= 0.85:
-                extracted.append(
-                    f"{item['variable']} = {item['answer']}"
+            if confidence >= 0.85 and item.get("rag_extracted") == "Yes":
+                entries.append(
+                    f"{item['variable']}={answer}"
                 )
 
-        if extracted:
+        if entries:
+            label = str(year) if year is not None else "Latest"
             lines.append(
-                f"{year}: " + "; ".join(extracted)
+                f"{label}: " + "; ".join(entries)
             )
 
     return "\n".join(lines)
 
 
+def _format_source_fields(
+    fields: Any,
+    answer: str,
+) -> List[str]:
+    result = [
+        str(field).strip()
+        for field in (fields or [])
+        if str(field).strip()
+    ]
+
+    clean_answer = str(answer or "").strip().strip("()-")
+
+    if len(result) == 1 and clean_answer:
+        if not re.search(r"\d", result[0]):
+            result[0] = f"{result[0]} – {clean_answer}"
+
+    return result
+
+
+def _safe_hyperlink(
+    page_number: Any,
+    source_link: str,
+) -> str:
+    return build_hyperlink(
+        _safe_int(page_number, -1),
+        source_link,
+    )
+
+
 def _apply_match(
-    match: Any,
-    metric: Dict[str, Any],
-    years: List[Any],
     answers_by_year: Dict[Any, List[Dict[str, Any]]],
-    all_metrics: List[Dict[str, Any]],
+    metric: Dict[str, Any],
+    match: Any,
+    years: List[Any],
     retrieved_docs: List[Document],
     source_link: str,
 ) -> None:
-    if (
-        _normalize_name(getattr(match, "variable", None))
-        != _normalize_name(metric.get("variable"))
-    ):
-        return
-
-    if (
-        _normalize_name(getattr(match, "worksheet", None))
-        != _normalize_name(metric.get("worksheet"))
-    ):
-        return
-
-    raw_answer = str(
-        getattr(match, "answer", "") or ""
-    ).strip()
-
-    if raw_answer.upper() in {"", "N/A", "NA", "NONE"}:
-        return
+    variable = metric.get("variable")
+    worksheet = metric.get("worksheet")
 
     match_year = getattr(match, "year", None)
 
-    if match_year is not None:
-        match_year = _safe_int(match_year)
-
-    if len(years) == 1:
-        year = match_year if match_year is not None else years[0]
-    elif match_year is not None:
-        year = match_year
+    if match_year is None:
+        if len(years) != 1:
+            logger.warning(
+                "Skipping %s: response does not specify its fiscal year.",
+                variable,
+            )
+            return
+        year = years[0]
     else:
-        return
+        year = _safe_int(match_year, -1)
 
     if year not in answers_by_year:
-        if years != [None]:
-            return
+        return
 
-        answers_by_year[year] = [
-            _empty_answer(item) for item in all_metrics
-        ]
+    if (
+        _normalize(getattr(match, "variable", ""))
+        != _normalize(variable)
+        or _normalize(getattr(match, "worksheet", ""))
+        != _normalize(worksheet)
+    ):
+        return
+
+    answer = normalize_answer_sign(
+        str(getattr(match, "answer", "") or "").strip()
+    )
+
+    if str(answer).upper() in {"", "N/A", "NA", "NONE"}:
+        return
+
+    source_fields = _format_source_fields(
+        getattr(match, "source_fields", None),
+        str(answer),
+    )
+
+    source_text = str(
+        getattr(match, "source_text", None) or ""
+    ).strip()
+
+    page_number = _safe_int(
+        getattr(match, "page_number", -1),
+        -1,
+    )
+
+    if not source_fields or not source_text or page_number < 0:
+        logger.warning(
+            "Skipping %s (%s): incomplete source evidence.",
+            variable,
+            year,
+        )
+        return
+
+    try:
+        confidence = float(
+            getattr(match, "confidence", 0) or 0
+        )
+        if not math.isfinite(confidence):
+            confidence = 0.0
+    except (TypeError, ValueError):
+        confidence = 0.0
 
     for item in answers_by_year[year]:
         if (
-            _normalize_name(item.get("worksheet"))
-            != _normalize_name(metric.get("worksheet"))
-            or _normalize_name(item.get("variable"))
-            != _normalize_name(metric.get("variable"))
+            _normalize(item.get("variable")) == _normalize(variable)
+            and _normalize(item.get("worksheet")) == _normalize(worksheet)
+            and item.get("answer") == "N/A"
         ):
+            item.update({
+                "answer": answer,
+                "confidence": confidence,
+                "source_fields": source_fields,
+                "source_heading": getattr(
+                    match,
+                    "source_heading",
+                    None,
+                ),
+                "source_text": source_text,
+                "page_number": page_number,
+                "formula": metric.get("formula"),
+                "source_link": _safe_hyperlink(
+                    page_number,
+                    source_link,
+                ),
+                "rag_extracted": "Yes",
+                "retrieved_chunks": [
+                    {
+                        "page_number": _safe_int(
+                            doc.metadata.get("page_number"),
+                            -1,
+                        ),
+                        "content": doc.page_content,
+                    }
+                    for doc in retrieved_docs
+                ],
+            })
+            break
+
+
+def _create_metric_context(
+    metric: Dict[str, Any],
+    retriever: Any,
+    primary_docs: List[Document],
+    settings: Any,
+    rerank_top_n: int,
+) -> tuple[str, List[Document]]:
+    variable = metric.get("variable", "")
+    worksheet = metric.get("worksheet", "")
+    description = metric.get("description", "")
+    additional_rules = metric.get("additional_rules", "")
+
+    query = _build_query(
+        variable=variable,
+        worksheet=worksheet,
+        description=description,
+        additional_rules=additional_rules,
+    )
+
+    docs = retriever.invoke(query)
+
+    if getattr(settings, "rag_rerank_enabled", True):
+        docs = _rerank(
+            docs,
+            query,
+            settings,
+            rerank_top_n,
+        )
+    else:
+        docs = docs[:rerank_top_n]
+
+    primary_pages = {
+        doc.metadata.get("page_number")
+        for doc in primary_docs
+    }
+
+    context_docs = list(primary_docs)
+    seen = {
+        (
+            doc.metadata.get("page_number"),
+            doc.page_content,
+        )
+        for doc in primary_docs
+    }
+
+    for doc in docs:
+        if _is_company_statement(doc.page_content):
             continue
 
-        if item.get("answer") != "N/A":
-            return
+        page_number = doc.metadata.get("page_number")
 
-        page_number = _safe_int(
-            getattr(match, "page_number", -1)
-        )
+        if page_number in primary_pages:
+            continue
 
-        try:
-            confidence = float(
-                getattr(match, "confidence", 0.0) or 0.0
-            )
-            if not math.isfinite(confidence):
-                confidence = 0.0
-        except (TypeError, ValueError):
-            confidence = 0.0
+        key = (page_number, doc.page_content)
 
-        source_fields = getattr(match, "source_fields", None) or []
+        if key in seen:
+            continue
 
-        if isinstance(source_fields, str):
-            source_fields = [source_fields]
+        context_docs.append(doc)
+        seen.add(key)
 
-        item.update({
-            "answer": raw_answer,
-            "confidence": confidence,
-            "page_number": page_number,
-            "source_fields": [
-                str(value).strip()
-                for value in source_fields
-                if str(value).strip()
-            ],
-            "source_heading": getattr(
-                match, "source_heading", None
-            ),
-            "source_text": getattr(match, "source_text", None) or "",
-            "formula": metric.get("formula"),
-            "source_link": (
-                build_hyperlink(page_number, source_link)
-                if page_number >= 0 and source_link
-                else "N/A"
-            ),
-            "rag_extracted": "Yes",
-            "retrieved_chunks": [
-                {
-                    "page_number": _safe_int(
-                        doc.metadata.get("page_number")
-                    ),
-                    "content": doc.page_content,
-                }
-                for doc in retrieved_docs
-            ],
-        })
-        return
+    context = "\n\n".join(
+        f"[Page {doc.metadata.get('page_number', '?')}]\n"
+        f"{doc.page_content}"
+        for doc in context_docs
+    )
+
+    return context, context_docs
 
 
-def _extract_metrics(
+def _extract_metric_batches(
+    *,
     metrics: List[Dict[str, Any]],
     years: List[Any],
     answers_by_year: Dict[Any, List[Dict[str, Any]]],
-    all_metrics: List[Dict[str, Any]],
     vectorstore: Chroma,
+    primary_docs: List[Document],
     structured_llm: Any,
     settings: Any,
     source_link: str,
+    retrieve_k: int,
+    rerank_top_n: int,
     errors: List[str],
 ) -> None:
-    retrieve_k = max(
-        _safe_int(
-            getattr(settings, "rag_similarity_top_k", 12),
-            12,
-        ),
+    retriever = vectorstore.as_retriever(
+        search_kwargs={"k": retrieve_k}
+    )
+    batch_size = max(
+        _safe_int(getattr(settings, "rag_batch_size", 4), 4),
         1,
     )
 
-    retrieve_k *= max(
-        _safe_int(
-            getattr(settings, "rag_retrieve_multiplier", 1),
-            1,
-        ),
-        1,
-    )
+    batches = [
+        metrics[index:index + batch_size]
+        for index in range(0, len(metrics), batch_size)
+    ]
 
-    for metric in metrics:
-        variable = metric.get("variable")
-        worksheet = metric.get("worksheet") or ""
+    for batch_number, batch in enumerate(batches, start=1):
+        batch_contexts = []
+        metric_context_docs = {}
 
         try:
-            query = _build_metric_query(metric)
+            for metric in batch:
+                variable = metric.get("variable", "")
 
-            docs = vectorstore.similarity_search(
-                query,
-                k=retrieve_k,
-            )
-
-            context = "\n\n".join(
-                f"[Page {doc.metadata.get('page_number', '?')}]\n"
-                f"{doc.page_content}"
-                for doc in docs
-            )
-
-            if not context.strip():
-                errors.append(
-                    f"No relevant report context found for {variable}."
+                context, context_docs = _create_metric_context(
+                    metric=metric,
+                    retriever=retriever,
+                    primary_docs=primary_docs,
+                    settings=settings,
+                    rerank_top_n=rerank_top_n,
                 )
+
+                if not context.strip():
+                    errors.append(
+                        f"No relevant context found for '{variable}'."
+                    )
+                    continue
+
+                metric_context_docs[
+                    (
+                        _normalize(metric.get("variable")),
+                        _normalize(metric.get("worksheet")),
+                    )
+                ] = context_docs
+
+                batch_contexts.append(
+                    f"""
+EVIDENCE FOR METRIC: {variable}
+WORKSHEET: {metric.get("worksheet", "")}
+
+{context}
+"""
+                )
+
+            if not batch_contexts:
                 continue
 
-            already_extracted = _format_already_extracted(
-                answers_by_year,
-                worksheet,
-            )
-
-            additional_rules = _get_additional_rules(metric)
-
-            metric_prompt = get_user_prompt([{
-                "worksheet": worksheet,
-                "row_id": metric.get("row_id"),
-                "variable": variable,
-                "description": metric.get("description"),
-                "formula": metric.get("formula"),
-                "priority": metric.get("priority"),
-                "remarks": metric.get("remarks"),
-                "additional_rules": additional_rules,
-            }])
-
-            messages = [
-                SystemMessage(
-                    content=RAG_RECOVERY_SYSTEM_PROMPT
-                ),
-                HumanMessage(
-                    content=build_rag_recovery_user_prompt(
-                        user_prompt=metric_prompt,
-                        years=years,
-                        context=context,
-                        worksheet=worksheet,
-                        already_extracted=already_extracted,
-                        additional_rules=additional_rules,
-                    )
-                ),
+            batch_metrics = [
+                metric for metric in batch
+                if (
+                    _normalize(metric.get("variable")),
+                    _normalize(metric.get("worksheet")),
+                ) in metric_context_docs
             ]
 
-            response = structured_llm.invoke(messages)
+            combined_context = "\n\n".join(batch_contexts)
+
+            worksheets = {
+                metric.get("worksheet", "")
+                for metric in batch_metrics
+            }
+
+            already_extracted = "\n".join(
+                _format_already_extracted(
+                    answers_by_year,
+                    worksheet,
+                )
+                for worksheet in worksheets
+            )
+
+            prompt = build_rag_recovery_user_prompt(
+                variable="",
+                years=years,
+                context=combined_context,
+                already_extracted=already_extracted,
+                metrics=batch_metrics,
+            )
+
+            logger.info(
+                "Processing RAG batch %s with %s metrics.",
+                batch_number,
+                len(batch_metrics),
+            )
+
+            response: MultiYearExtractionResponse = (
+                structured_llm.invoke([
+                    SystemMessage(
+                        content=RAG_RECOVERY_SYSTEM_PROMPT
+                    ),
+                    HumanMessage(content=prompt),
+                ])
+            )
 
             errors.extend(response.errors or [])
 
             for match in response.answers or []:
+                match_key = (
+                    _normalize(getattr(match, "variable", "")),
+                    _normalize(getattr(match, "worksheet", "")),
+                )
+
+                metric = next(
+                    (
+                        item for item in batch_metrics
+                        if (
+                            _normalize(item.get("variable")),
+                            _normalize(item.get("worksheet")),
+                        ) == match_key
+                    ),
+                    None,
+                )
+
+                if metric is None:
+                    logger.warning(
+                        "Ignoring unexpected metric in batch response: %s",
+                        getattr(match, "variable", ""),
+                    )
+                    continue
+
                 _apply_match(
-                    match=match,
-                    metric=metric,
-                    years=years,
                     answers_by_year=answers_by_year,
-                    all_metrics=all_metrics,
-                    retrieved_docs=docs,
+                    metric=metric,
+                    match=match,
+                    years=years,
+                    retrieved_docs=metric_context_docs.get(
+                        match_key,
+                        [],
+                    ),
                     source_link=source_link,
                 )
 
         except Exception as exc:
+            batch_variables = [
+                metric.get("variable", "")
+                for metric in batch
+            ]
+
             errors.append(
-                f"RAG extraction failed for '{variable}': {exc}"
+                f"RAG recovery failed for batch "
+                f"{batch_number} ({', '.join(batch_variables)}): {exc}"
+            )
+
+            logger.exception(
+                "RAG recovery failed for batch %s.",
+                batch_number,
             )
 
 
-def _get_structured_llm(
-    state: FinancialGraphState,
-    settings: Any,
-) -> Any:
-    llm = state.get("llm")
-
-    if llm is None:
-        llm = create_llm(
-            azure_deployment=settings.rag_llm_model,
-            top_p=1.0,
-        )
-
-    try:
-        llm = llm.bind(temperature=0.0, seed=42)
-    except Exception:
-        llm = llm.bind(temperature=0.0)
-
-    return (
-        llm.with_structured_output(MultiYearExtractionResponse)
-        .with_retry(
-            wait_exponential_jitter=True,
-            stop_after_attempt=3,
-        )
-    )
-
-
 def rag_recovery(state: FinancialGraphState) -> dict:
-    errors = list(state.get("errors", []) or [])
     excel_data = list(state.get("excel_data", []) or [])
 
     selected_pages = sorted(
         state.get("selected_pages", []) or [],
         key=lambda page: _safe_int(
-            page.get("page_number")
-            if page.get("page_number") is not None
-            else page.get("page"),
-            0,
+            page.get("page_number", page.get("page"))
         ),
     )
 
-    if TEST_SHEET:
-        excel_data = [
-            metric
-            for metric in excel_data
-            if metric.get("worksheet") == TEST_SHEET
-        ]
+    selected_pages = _filter_consolidated_pages(
+        selected_pages
+    )
 
-    if not excel_data:
-        return {
-            "original_answers": [],
-            "answers": [],
-            "answers_by_year": {},
-            "years": [],
-            "errors": errors + ["No template metrics found."],
-            "use_rag": False,
-        }
+    errors = list(state.get("errors", []) or [])
 
     if not selected_pages:
-        empty_answers = [
+        empty = [
             _empty_answer(metric)
             for metric in excel_data
         ]
 
         return {
-            "original_answers": empty_answers,
-            "answers": empty_answers,
+            "original_answers": empty,
+            "answers": empty,
             "answers_by_year": {},
             "years": [],
-            "errors": errors + ["No selected report pages available."],
+            "errors": errors + [
+                "No selected pages available for RAG."
+            ],
             "use_rag": False,
         }
 
@@ -856,23 +1020,73 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         for year in years
     }
 
-    subtotal_metrics = [
-        metric
-        for metric in excel_data
-        if _is_subtotal_metric(metric)
+    metrics = sorted(
+        excel_data,
+        key=lambda metric: (
+            str(metric.get("worksheet", "")),
+            _safe_int(metric.get("row_id")),
+        ),
+    )
+
+    metrics = _filter_test_worksheet(metrics)
+
+    if not metrics:
+        latest = years[0]
+        answers = answers_by_year.get(latest, [])
+
+        return {
+            "original_answers": answers,
+            "answers": answers,
+            "answers_by_year": answers_by_year,
+            "years": [
+                year for year in years
+                if year is not None
+            ],
+            "errors": errors,
+            "use_rag": False,
+        }
+
+    direct_metrics = [
+        metric for metric in metrics
+        if _get_processing_type(metric) == "EXTRACT"
     ]
 
-    extract_metrics = [
-        metric
-        for metric in excel_data
-        if not _is_subtotal_metric(metric)
+    subtotal_metrics = [
+        metric for metric in metrics
+        if _get_processing_type(metric) == "CALCULATE"
     ]
+
+    if subtotal_metrics:
+        logger.info(
+            "Skipping direct extraction for %s subtotal metrics: %s",
+            len(subtotal_metrics),
+            [
+                metric.get("variable")
+                for metric in subtotal_metrics
+            ],
+        )
+
+    if not direct_metrics:
+        latest = years[0]
+        answers = answers_by_year.get(latest, [])
+
+        return {
+            "original_answers": answers,
+            "answers": answers,
+            "answers_by_year": answers_by_year,
+            "years": [
+                year for year in years
+                if year is not None
+            ],
+            "errors": errors,
+            "use_rag": False,
+        }
 
     settings = get_settings()
 
     source_link = (
-        getattr(settings, "sharepoint_link", "")
-        + str(state.get("pdf_file_name") or "").replace(" ", "%20")
+        settings.sharepoint_link
+        + state.get("pdf_file_name", "").replace(" ", "%20")
     )
 
     try:
@@ -885,7 +1099,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
             ),
         )
 
-        vectorstore = _build_vectorstore(
+        vectorstore = _build_inmemory_index(
             pages=selected_pages,
             embedding_model=embedding_model,
             chunk_size=_safe_int(
@@ -896,89 +1110,110 @@ def rag_recovery(state: FinancialGraphState) -> dict:
                 settings.rag_chunk_overlap,
                 200,
             ),
+            page_char_limit=_safe_int(
+                getattr(settings, "rag_page_char_limit", 4000),
+                4000,
+            ),
         )
 
         if vectorstore is None:
-            raise ValueError("No valid report content was indexed.")
+            raise ValueError(
+                "Unable to build the RAG index."
+            )
 
-        structured_llm = _get_structured_llm(state, settings)
+        llm = create_llm(
+            azure_deployment=settings.rag_llm_model,
+            top_p=1.0,
+        )
+
+        try:
+            llm = llm.bind(
+                temperature=0.0,
+                seed=42,
+            )
+        except Exception:
+            llm = llm.bind(
+                temperature=0.0
+            )
+
+        structured_llm = (
+            llm.with_structured_output(
+                MultiYearExtractionResponse
+            )
+            .with_retry(
+                wait_exponential_jitter=True,
+                stop_after_attempt=3,
+            )
+        )
 
     except Exception as exc:
-        empty_answers = [
-            _empty_answer(metric)
-            for metric in excel_data
-        ]
+        logger.exception(
+            "RAG initialization failed"
+        )
 
         return {
-            "original_answers": empty_answers,
-            "answers": empty_answers,
-            "answers_by_year": answers_by_year,
-            "years": [year for year in years if year is not None],
-            "errors": errors + [f"RAG initialization failed: {exc}"],
+            "errors": errors + [
+                f"RAG initialization failed: {exc}"
+            ],
             "use_rag": False,
         }
 
-    extract_metrics.sort(
-        key=lambda metric: (
-            str(metric.get("worksheet") or ""),
-            _safe_int(metric.get("row_id"), 0),
-        )
+    primary_docs = _primary_statement_docs(
+        selected_pages
     )
 
-    _extract_metrics(
-        metrics=extract_metrics,
+    retrieve_k = max(
+        _safe_int(
+            settings.rag_similarity_top_k,
+            10,
+        )
+        * max(
+            _safe_int(
+                getattr(
+                    settings,
+                    "rag_retrieve_multiplier",
+                    1,
+                ),
+                1,
+            ),
+            1,
+        ),
+        20,
+    )
+
+    rerank_top_n = max(
+        _safe_int(
+            settings.rag_rerank_top_n,
+            8,
+        ),
+        1,
+    )
+
+    _extract_metric_batches(
+        metrics=direct_metrics,
         years=years,
         answers_by_year=answers_by_year,
-        all_metrics=excel_data,
         vectorstore=vectorstore,
+        primary_docs=primary_docs,
         structured_llm=structured_llm,
         settings=settings,
         source_link=source_link,
+        retrieve_k=retrieve_k,
+        rerank_top_n=rerank_top_n,
         errors=errors,
     )
 
-    subtotal_metrics.sort(
-        key=lambda metric: (
-            str(metric.get("worksheet") or ""),
-            _safe_int(metric.get("row_id"), 0),
-        )
-    )
-
-    if subtotal_metrics:
-        _extract_metrics(
-            metrics=subtotal_metrics,
-            years=years,
-            answers_by_year=answers_by_year,
-            all_metrics=excel_data,
-            vectorstore=vectorstore,
-            structured_llm=structured_llm,
-            settings=settings,
-            source_link=source_link,
-            errors=errors,
-        )
-
-    available_years = sorted(
-        year
-        for year in answers_by_year
-        if year is not None
-    )
-
-    latest_year = (
-        max(available_years)
-        if available_years
-        else None
-    )
-
-    answers = answers_by_year.get(
-        latest_year,
-        answers_by_year.get(None, []),
-    )
+    latest = years[0]
+    answers = answers_by_year.get(latest, [])
 
     return {
         "original_answers": answers,
         "answers": answers,
         "answers_by_year": answers_by_year,
-        "years": available_years,
+        "years": [
+            year for year in years
+            if year is not None
+        ],
         "errors": errors,
         "use_rag": True,
         "rag_collection_name": "in-memory-chroma",
