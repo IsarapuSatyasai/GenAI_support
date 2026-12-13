@@ -4,7 +4,7 @@
 from typing import Any, Dict, List, Optional
 
 
-RAG_RECOVERY_SYSTEM_PROMPT = """You are a senior financial analyst specializing in extracting financial and business information from annual reports and mapping it into predefined financial spreading templates.
+RAG_RECOVERY_SYSTEM_PROMPT = """You are a senior financial analyst specializing in extracting financial and business information from annual reports and mapping them into predefined financial spreading templates.
 
 Your task is to recover missing or incorrect template metrics using only the supplied annual report evidence and the applicable template instructions.
 
@@ -212,6 +212,46 @@ Skip metrics without Additional Rules.
 Do not return answer objects for skipped metrics.
 Return N/A for eligible metrics only when their evidence
 is missing, ambiguous, or insufficient.
+
+## Workflow Input and Output Compatibility
+
+The application supplies metrics in batches. Each metric includes
+its worksheet, Variable, Description, and Additional Rules.
+
+The annual report context may contain separate evidence sections
+for different metrics. Each section identifies the metric and
+worksheet for which the evidence was retrieved.
+
+Use only the evidence supplied in the current request.
+
+Return a structured response compatible with
+MultiYearExtractionResponse:
+
+- years: List of integer fiscal years represented in the response.
+- answers: List of answer objects.
+- errors: List of extraction issues, or an empty list.
+
+Each answer object must use the following fields:
+- worksheet
+- variable
+- year
+- answer
+- confidence
+- page_number
+- source_fields
+- formula
+- source_link
+- source_heading
+- source_text
+
+Preserve the exact worksheet and Variable supplied in the metric.
+Use the actual fiscal year for each answer.
+Use source_fields as a list of exact report line names and values.
+Use the supplied formula when available; otherwise use null.
+Use source_link as "N/A" when no link is supplied.
+Use source_heading as null when unavailable.
+Use source_text as the exact supporting evidence.
+Do not invent additional output fields.
 """
 
 
@@ -226,9 +266,12 @@ def build_rag_recovery_user_prompt(
     previous_answer: str = "",
     metrics: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
-    """Build a template-driven recovery prompt for eligible metrics."""
+    """Build a batched recovery prompt for eligible template metrics."""
 
-    valid_years = [year for year in years if year is not None]
+    valid_years = [
+        year for year in years
+        if year is not None
+    ]
 
     year_block = (
         f"Target fiscal years: {valid_years}.\n"
@@ -363,6 +406,10 @@ Processing Type: {processing_type}
         "PROCESSING: SUBTOTAL.\n"
         "17. Return one answer object per eligible metric and "
         "requested fiscal year.\n\n"
+        "The evidence below may contain separate sections for "
+        "different metrics. Match each section to its corresponding "
+        "worksheet and Variable. Do not transfer evidence between "
+        "metrics.\n\n"
         f"RETRIEVED ANNUAL REPORT CONTEXT\n{context}"
     )
 
@@ -370,10 +417,9 @@ Processing Type: {processing_type}
 
 ### RAG_RECOVERY_NODE
 ```python
-  
 
 from functools import lru_cache
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from uuid import uuid4
 import logging
 import math
@@ -444,7 +490,19 @@ def _safe_int(value: Any, default: int = 0) -> int:
         return default
 
 
-def _metric_key(metric: Dict[str, Any]) -> tuple:
+def _parse_year(value: Any) -> Optional[int]:
+    if value is None:
+        return None
+
+    if isinstance(value, (int, float)):
+        year = _safe_int(value, -1)
+        return year if 1900 <= year <= 2100 else None
+
+    match = re.search(r"\b(?:19|20)\d{2}\b", str(value))
+    return int(match.group()) if match else None
+
+
+def _metric_key(metric: Dict[str, Any]) -> Tuple[str, str]:
     return (
         _normalize(metric.get("variable")),
         _normalize(metric.get("worksheet")),
@@ -479,6 +537,9 @@ def _is_primary_statement(text: str) -> bool:
 def _get_processing_type(metric: Dict[str, Any]) -> str:
     rules = str(metric.get("additional_rules") or "").strip().upper()
 
+    if not rules:
+        return "SKIP"
+
     if rules.startswith("PROCESSING: SUBTOTAL"):
         return "CALCULATE"
 
@@ -494,9 +555,9 @@ def _empty_answer(metric: Dict[str, Any]) -> Dict[str, Any]:
         "page_number": -1,
         "source_fields": [],
         "formula": metric.get("formula"),
+        "source_link": "N/A",
         "source_heading": None,
         "source_text": None,
-        "source_link": "N/A",
         "rag_extracted": "No",
         "retrieved_chunks": [],
     }
@@ -510,7 +571,8 @@ def _filter_test_worksheet(
 
     return [
         metric for metric in metrics
-        if _normalize(metric.get("worksheet")) == _normalize(TEST_WORKSHEET)
+        if _normalize(metric.get("worksheet"))
+        == _normalize(TEST_WORKSHEET)
     ]
 
 
@@ -540,10 +602,19 @@ def _build_inmemory_index(
             -1,
         )
 
+        if page_number < 1:
+            continue
+
+        categories = page.get("categories") or []
+        if isinstance(categories, str):
+            categories = [categories]
+
         metadata = {
             "page_number": page_number,
             "is_primary": _is_primary_statement(text),
-            "categories": ",".join(page.get("categories") or []),
+            "categories": ",".join(
+                str(category) for category in categories
+            ),
         }
 
         if len(text) <= page_char_limit:
@@ -567,22 +638,35 @@ def _build_inmemory_index(
     return Chroma.from_documents(
         documents,
         embedding_model,
-        ids=[f"doc_{index:06d}" for index in range(len(documents))],
+        ids=[
+            f"doc_{index:06d}"
+            for index in range(len(documents))
+        ],
         collection_name=f"rag_recovery_{uuid4().hex}",
     )
 
 
 def _build_query(metric: Dict[str, Any]) -> str:
+    rules = str(metric.get("additional_rules") or "").strip()
+    rules = re.sub(
+        r"^PROCESSING:\s*(?:SUBTOTAL|DIRECT EXTRACTION)\s*",
+        "",
+        rules,
+        flags=re.IGNORECASE,
+    )
+
+    parts = [
+        metric.get("variable"),
+        metric.get("worksheet"),
+        metric.get("description"),
+        rules,
+    ]
+
     return " ".join(
-        str(metric.get(field) or "").strip()
-        for field in (
-            "variable",
-            "worksheet",
-            "description",
-            "additional_rules",
-        )
-        if str(metric.get(field) or "").strip()
-    ).replace("_", " ")
+        str(part).strip().replace("_", " ")
+        for part in parts
+        if str(part or "").strip()
+    )
 
 
 @lru_cache(maxsize=2)
@@ -612,7 +696,23 @@ def _rerank(
             zip(scores, docs),
             key=lambda item: (
                 -float(item[0]),
-                _safe_int(item[1].metadata.get("page_number"), -1),
+                not (
+                    item[1].metadata.get("is_primary", False)
+                    or any(
+                        category in str(
+                            item[1].metadata.get("categories", "")
+                        ).lower()
+                        for category in (
+                            "income_statement",
+                            "balance_sheet",
+                            "cash_flow",
+                        )
+                    )
+                ),
+                _safe_int(
+                    item[1].metadata.get("page_number"),
+                    -1,
+                ),
             ),
         )
 
@@ -661,25 +761,15 @@ def _format_already_extracted(
     return "\n".join(lines)
 
 
-def _format_source_fields(
-    fields: Any,
-    answer: str,
-) -> List[str]:
+def _format_source_fields(fields: Any) -> List[str]:
     if isinstance(fields, str):
         fields = [fields]
 
-    result = [
+    return [
         str(field).strip()
         for field in (fields or [])
         if str(field).strip()
     ]
-
-    clean_answer = str(answer or "").strip().strip("()-")
-
-    if len(result) == 1 and clean_answer and not re.search(r"\d", result[0]):
-        result[0] = f"{result[0]} – {clean_answer}"
-
-    return result
 
 
 def _safe_hyperlink(
@@ -690,6 +780,27 @@ def _safe_hyperlink(
         _safe_int(page_number, -1),
         source_link,
     )
+
+
+def _ensure_year_bucket(
+    answers_by_year: Dict[Any, List[Dict[str, Any]]],
+    year: int,
+) -> None:
+    if year in answers_by_year:
+        return
+
+    source_items = answers_by_year.get(None)
+
+    if source_items is None:
+        source_items = next(
+            iter(answers_by_year.values()),
+            [],
+        )
+
+    answers_by_year[year] = [
+        dict(item)
+        for item in source_items
+    ]
 
 
 def _apply_match(
@@ -703,28 +814,68 @@ def _apply_match(
     variable = metric.get("variable")
     worksheet = metric.get("worksheet")
 
-    match_year = getattr(match, "year", None)
-
-    if match_year is None:
-        if len(years) != 1:
-            logger.warning(
-                "Skipping %s: response does not specify its fiscal year.",
-                variable,
-            )
-            return
-        year = years[0]
-    else:
-        year = _safe_int(match_year, -1)
-
-    if year not in answers_by_year:
-        return
-
     if (
-        _normalize(getattr(match, "variable", "")) != _normalize(variable)
+        _normalize(getattr(match, "variable", ""))
+        != _normalize(variable)
         or _normalize(getattr(match, "worksheet", ""))
         != _normalize(worksheet)
     ):
+        logger.warning(
+            "Ignoring mismatched response for metric '%s'.",
+            variable,
+        )
         return
+
+    target_years = [
+        year for year in years
+        if year is not None
+    ]
+
+    match_year = _parse_year(
+        getattr(match, "year", None)
+    )
+
+    if match_year is None:
+        if len(target_years) == 1:
+            year = target_years[0]
+        elif not target_years:
+            year = None
+        else:
+            logger.warning(
+                "Skipping %s: response has no year while multiple "
+                "target years were requested.",
+                variable,
+            )
+            return
+    else:
+        year = match_year
+
+        if target_years and year not in target_years:
+            logger.warning(
+                "Skipping %s: returned year %s is not in target years %s.",
+                variable,
+                year,
+                target_years,
+            )
+            return
+
+    if year not in answers_by_year:
+        if year is None:
+            logger.warning(
+                "Skipping %s: no valid fiscal year bucket exists.",
+                variable,
+            )
+            return
+
+        if target_years:
+            logger.warning(
+                "Skipping %s: fiscal year %s has no target bucket.",
+                variable,
+                year,
+            )
+            return
+
+        _ensure_year_bucket(answers_by_year, year)
 
     answer = normalize_answer_sign(
         str(getattr(match, "answer", "") or "").strip()
@@ -734,8 +885,7 @@ def _apply_match(
         return
 
     source_fields = _format_source_fields(
-        getattr(match, "source_fields", None),
-        str(answer),
+        getattr(match, "source_fields", None)
     )
 
     source_text = str(
@@ -747,20 +897,55 @@ def _apply_match(
         -1,
     )
 
-    if not source_fields or not source_text or page_number < 0:
+    retrieved_page_numbers = {
+        _safe_int(doc.metadata.get("page_number"), -1)
+        for doc in retrieved_docs
+    }
+
+    if not source_fields:
         logger.warning(
-            "Skipping %s (%s): incomplete source evidence.",
+            "Skipping %s (%s): source_fields are missing.",
             variable,
             year,
         )
         return
 
+    if not source_text:
+        logger.warning(
+            "Skipping %s (%s): source_text is missing.",
+            variable,
+            year,
+        )
+        return
+
+    if page_number < 1:
+        logger.warning(
+            "Skipping %s (%s): invalid source page number %s.",
+            variable,
+            year,
+            page_number,
+        )
+        return
+
+    if page_number not in retrieved_page_numbers:
+        logger.warning(
+            "Skipping %s (%s): page %s was not in its retrieved context.",
+            variable,
+            year,
+            page_number,
+        )
+        return
+
     try:
-        confidence = float(getattr(match, "confidence", 0) or 0)
+        confidence = float(
+            getattr(match, "confidence", 0) or 0
+        )
         if not math.isfinite(confidence):
             confidence = 0.0
     except (TypeError, ValueError):
         confidence = 0.0
+
+    confidence = min(max(confidence, 0.0), 1.0)
 
     retrieved_chunks = [
         {
@@ -805,7 +990,7 @@ def _create_metric_context(
     retriever: Any,
     settings: Any,
     rerank_top_n: int,
-) -> tuple:
+) -> Tuple[str, List[Document]]:
     query = _build_query(metric)
     docs = retriever.invoke(query)
 
@@ -823,10 +1008,12 @@ def _create_metric_context(
         if _is_company_statement(doc.page_content):
             continue
 
-        key = (
+        page_number = _safe_int(
             doc.metadata.get("page_number"),
-            doc.page_content,
+            -1,
         )
+
+        key = (page_number, doc.page_content)
 
         if key in seen:
             continue
@@ -861,7 +1048,10 @@ def _extract_metric_batches(
     )
 
     batch_size = max(
-        _safe_int(getattr(settings, "rag_batch_size", 4), 4),
+        _safe_int(
+            getattr(settings, "rag_batch_size", 4),
+            4,
+        ),
         1,
     )
 
@@ -923,7 +1113,10 @@ WORKSHEET: {metric.get("worksheet", "")}
         }
 
         already_extracted = "\n".join(
-            _format_already_extracted(answers_by_year, worksheet)
+            _format_already_extracted(
+                answers_by_year,
+                worksheet,
+            )
             for worksheet in worksheets
         )
 
@@ -1003,28 +1196,45 @@ WORKSHEET: {metric.get("worksheet", "")}
             )
 
 
+def _build_source_link(settings: Any, state: FinancialGraphState) -> str:
+    base_link = str(
+        getattr(settings, "sharepoint_link", "") or ""
+    )
+    pdf_file_name = str(
+        state.get("pdf_file_name", "") or ""
+    ).replace(" ", "%20")
+
+    if not base_link or not pdf_file_name:
+        return ""
+
+    return base_link + pdf_file_name
+
+
+def _latest_year(answers_by_year: Dict[Any, Any]) -> Any:
+    available_years = [
+        year for year in answers_by_year
+        if year is not None
+    ]
+
+    return max(available_years) if available_years else None
+
+
 def rag_recovery(state: FinancialGraphState) -> dict:
     excel_data = list(state.get("excel_data", []) or [])
+    errors = list(state.get("errors", []) or [])
 
     selected_pages = sorted(
         state.get("selected_pages", []) or [],
         key=lambda page: _safe_int(
-            page.get("page_number", page.get("page)),
+            page.get("page_number", page.get("page")),
             -1,
         ),
     )
 
-    errors = list(state.get("errors", []) or [])
-
- 
-   selected_pages = sorted(
-       state.get("selected_pages", []) or [],
-       key=lambda page: _safe_int(
-           page.get("page_number", page.get("page")),
-           -1,
-       ),
-   )
-
+    selected_pages = [
+        page for page in selected_pages
+        if _get_page_text(page).strip()
+    ]
 
     if not selected_pages:
         empty = [
@@ -1064,14 +1274,17 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     metrics = _filter_test_worksheet(metrics)
 
     if not metrics:
-        latest = years[0]
+        latest = _latest_year(answers_by_year)
         answers = answers_by_year.get(latest, [])
 
         return {
             "original_answers": answers,
             "answers": answers,
             "answers_by_year": answers_by_year,
-            "years": [year for year in years if year is not None],
+            "years": [
+                year for year in answers_by_year
+                if year is not None
+            ],
             "errors": errors,
             "use_rag": False,
         }
@@ -1086,6 +1299,18 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         if _get_processing_type(metric) == "CALCULATE"
     ]
 
+    skipped_metrics = [
+        metric for metric in metrics
+        if _get_processing_type(metric) == "SKIP"
+    ]
+
+    if skipped_metrics:
+        logger.info(
+            "Skipping %s metrics because Additional Rules are blank: %s",
+            len(skipped_metrics),
+            [metric.get("variable") for metric in skipped_metrics],
+        )
+
     if subtotal_metrics:
         logger.info(
             "Skipping direct extraction for %s subtotal metrics: %s",
@@ -1094,24 +1319,23 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         )
 
     if not direct_metrics:
-        latest = years[0]
+        latest = _latest_year(answers_by_year)
         answers = answers_by_year.get(latest, [])
 
         return {
             "original_answers": answers,
             "answers": answers,
             "answers_by_year": answers_by_year,
-            "years": [year for year in years if year is not None],
+            "years": [
+                year for year in answers_by_year
+                if year is not None
+            ],
             "errors": errors,
             "use_rag": False,
         }
 
     settings = get_settings()
-
-    source_link = (
-        settings.sharepoint_link
-        + state.get("pdf_file_name", "").replace(" ", "%20")
-    )
+    source_link = _build_source_link(settings, state)
 
     try:
         embedding_model = AzureOpenAIEmbeddings(
@@ -1126,8 +1350,14 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         vectorstore = _build_inmemory_index(
             pages=selected_pages,
             embedding_model=embedding_model,
-            chunk_size=_safe_int(settings.rag_chunk_size, 2000),
-            chunk_overlap=_safe_int(settings.rag_chunk_overlap, 200),
+            chunk_size=_safe_int(
+                settings.rag_chunk_size,
+                2000,
+            ),
+            chunk_overlap=_safe_int(
+                settings.rag_chunk_overlap,
+                200,
+            ),
             page_char_limit=_safe_int(
                 getattr(settings, "rag_page_char_limit", 4000),
                 4000,
@@ -1137,10 +1367,13 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         if vectorstore is None:
             raise ValueError("Unable to build the RAG index.")
 
-        llm = create_llm(
-            azure_deployment=settings.rag_llm_model,
-            top_p=1.0,
-        )
+        llm = state.get("llm")
+
+        if llm is None:
+            llm = create_llm(
+                azure_deployment=settings.rag_llm_model,
+                top_p=1.0,
+            )
 
         try:
             llm = llm.bind(
@@ -1161,7 +1394,17 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     except Exception as exc:
         logger.exception("RAG initialization failed.")
 
+        latest = _latest_year(answers_by_year)
+        answers = answers_by_year.get(latest, [])
+
         return {
+            "original_answers": answers,
+            "answers": answers,
+            "answers_by_year": answers_by_year,
+            "years": [
+                year for year in answers_by_year
+                if year is not None
+            ],
             "errors": errors + [
                 f"RAG initialization failed: {exc}"
             ],
@@ -1198,18 +1441,25 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         errors=errors,
     )
 
-    latest = years[0]
+    latest = _latest_year(answers_by_year)
     answers = answers_by_year.get(latest, [])
+
+    output_years = sorted(
+        [
+            year for year in answers_by_year
+            if year is not None
+        ],
+        reverse=True,
+    )
 
     return {
         "original_answers": answers,
         "answers": answers,
         "answers_by_year": answers_by_year,
-        "years": [year for year in years if year is not None],
+        "years": output_years,
         "errors": errors,
         "use_rag": True,
         "rag_collection_name": "in-memory-chroma",
     }
-
 
 ```
