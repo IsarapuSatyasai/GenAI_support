@@ -1,6 +1,328 @@
 ### PROMPT
 ```python
+import re
+import unicodedata
 from typing import Any, Dict, List, Optional
+
+
+INCOME_STATEMENT_ADDITIONAL_RULES = {
+    "Net Sales 1": """
+Extract revenue from the sale of goods or services to customers.
+Use reported net revenue or net sales. Exclude VAT and other
+sales taxes collected on behalf of authorities. Do not use
+gross billings, payment volume, transaction volume, or funds
+processed as revenue unless the report explicitly identifies
+the amount as recognized revenue.
+""",
+    "Cost of Goods Sold 1": """
+Extract costs directly attributable to delivering the company's
+products or services. Do not use total operating expenses or
+general administrative expenses. Do not include an amount
+already separately classified as third-party services.
+""",
+    "Cost of Goods Sold 2": """
+Extract a separately disclosed cost-of-sales component only
+when it is explicitly identifiable in the report. Do not reuse
+the same amount extracted for Cost of Goods Sold 1. Do not
+allocate an undisclosed residual.
+""",
+    "Cost of Goods Sold 3": """
+Extract a separately disclosed cost-of-sales component only
+when it is explicitly identifiable in the report. Do not reuse
+amounts assigned to Cost of Goods Sold 1 or Cost of Goods Sold 2.
+Do not infer a residual.
+""",
+    "3rd Party Svc's (Sub-Contr Work)": """
+Extract costs paid to external service providers, subcontractors,
+or third parties for work performed on behalf of the company.
+Do not include employee salaries, internal personnel costs,
+or general operating expenses. Do not use total cost of sales
+unless the third-party component is separately identifiable.
+""",
+    "GROSS INCOME": """
+Use reported gross profit or gross income when it represents
+revenue less the relevant cost of sales. Do not substitute
+revenue, EBITDA, or operating income. Do not calculate a
+subtotal when the metric is marked PROCESSING: SUBTOTAL.
+""",
+    "Other Income": """
+Extract operating or non-operating income not already included
+in reported revenue, using the template's intended classification.
+Exclude gains or income separately mapped to financial income,
+foreign exchange, or extraordinary items. Do not double-count
+income already included in net sales.
+""",
+    "Salaries": """
+Extract employee salary and wage expenses. Include fixed and
+variable employee remuneration where reported. Exclude
+pension costs, share-based payment expenses, contractor fees,
+and other employee benefits when separately disclosed.
+""",
+    "Pension Costs & Empl Benefit - cash": """
+Extract cash-based pension contributions and employee benefit
+expenses. Exclude non-cash pension movements, share-based
+payment expenses, and amounts already classified as salaries.
+Use the reported expense or contribution amount that matches
+the reporting period.
+""",
+    "Pension Costs & Empl Benefit - non-cash": """
+Extract non-cash pension and employee benefit expenses or
+movements. Exclude cash contributions and ordinary salary
+expenses. Do not classify a cash contribution as non-cash.
+""",
+    "Share Options & Assoc Costs - non-cash": """
+Extract share-based payment expenses and associated non-cash
+employee compensation costs. Use the income-statement expense
+for the reporting year, not the fair value of outstanding options
+or the number of options granted. Exclude cash-settled
+compensation if separately identifiable.
+""",
+    "Other Labour Costs": """
+Extract employee-related expenses not classified as salaries,
+pension costs, employee benefits, or share-based payments.
+Use separately disclosed staff-related costs only. Exclude
+contractor and subcontractor costs unless the template
+specifically includes them.
+""",
+    "Operating Lease payments": """
+Extract operating lease expense or payments in accordance
+with the template's cash operating lease definition. Do not
+substitute total lease liabilities, right-of-use asset depreciation,
+or financing lease interest. Avoid double-counting lease costs
+included in another expense category.
+""",
+    "General Costs": """
+Extract general and administrative operating expenses that
+are not separately classified elsewhere in the template.
+Exclude salaries, pension and employee benefits, share-based
+payments, contractor costs, depreciation, amortisation,
+impairments, and finance costs when separately disclosed.
+Do not use total operating expenses if it includes categories
+already extracted separately.
+""",
+    "Sustainable EBITDA": """
+Use a specifically reported sustainable or normalized EBITDA
+figure only when the report identifies it as such. Do not
+substitute reported EBITDA or calculate an adjusted figure
+from management commentary unless the report provides the
+relevant reconciliation and the template permits it.
+""",
+    "EBITDA": """
+Use reported EBITDA when explicitly disclosed. Do not
+substitute EBIT, operating profit, or adjusted EBITDA for
+reported EBITDA. If EBITDA is not reported, return N/A
+unless the template explicitly permits a supported calculation.
+""",
+    "Depreciation": """
+Extract depreciation expense for tangible assets and
+right-of-use assets where included in the reported expense.
+Exclude amortisation of intangible assets and impairment
+charges when separately disclosed. Do not use accumulated
+depreciation from the balance sheet.
+""",
+    "Amortisation": """
+Extract amortisation expense for intangible assets. Exclude
+depreciation of tangible assets and impairment charges when
+separately disclosed. Do not use accumulated amortisation
+from the balance sheet.
+""",
+    "EBIT": """
+Use reported EBIT or operating profit when the report's
+definition is consistent with earnings before interest and tax.
+Do not substitute EBITDA, profit before tax, or net income.
+Do not calculate EBIT unless the template explicitly permits it.
+""",
+    "Interest Received - cash": """
+Extract interest income received or recognized as cash-based
+interest income, according to the template definition.
+Exclude interest receivable balances, non-cash fair-value
+movements, dividend income, and other financial income
+unless explicitly included in the reported interest amount.
+""",
+    "Interest Paid - cash": """
+Extract cash-based interest expense or interest paid.
+Exclude principal repayments, lease liabilities, and non-cash
+finance movements unless the report explicitly includes them
+in the relevant interest expense figure.
+""",
+    "Income from Other Finan Assets - cash": """
+Extract cash income from other financial assets, such as
+interest or distributions, when separately disclosed and
+consistent with the template definition. Exclude fair-value
+gains and other non-cash movements.
+""",
+    "Income from Other Finan Assets- non-cash": """
+Extract non-cash income or gains from other financial assets,
+including reported fair-value movements where applicable.
+Exclude cash interest received and cash distributions.
+Do not use the carrying value of financial assets.
+""",
+    "EBT": """
+Use reported earnings or profit before tax. Exclude income tax
+expense. Do not substitute EBIT, EBITDA, or net income.
+""",
+    "Income Tax - cash": """
+Extract cash income tax paid or the cash-based tax expense
+specified by the template. Do not use the total tax expense
+when it includes deferred tax. Exclude tax payable balances
+unless the template explicitly requests them.
+""",
+    "Income Tax - non-cash": """
+Extract deferred or other non-cash income tax expense or
+benefit. Exclude cash tax paid. Use the income-statement
+amount for the reporting period, not the closing deferred
+tax asset or liability balance.
+""",
+    "NET INCOME BEFORE EXTRAORDINARIES": """
+Use reported profit after tax before extraordinary items
+when separately disclosed. Do not substitute net income
+after extraordinary items or profit before tax. Do not
+calculate a residual unless the template explicitly permits it.
+""",
+    "Extraordinary Losses - cash": """
+Extract separately disclosed extraordinary losses that are
+cash-based and attributable to the reporting period.
+Exclude ordinary operating expenses, non-cash impairments,
+and foreign exchange losses unless the report classifies
+them as extraordinary and the template permits inclusion.
+""",
+    "Extraordinary Losses - non-cash": """
+Extract separately disclosed non-cash extraordinary losses.
+Exclude cash-based extraordinary losses, ordinary operating
+expenses, and amounts already classified as impairments
+unless the template definition explicitly includes them.
+""",
+    "Extraordinary Gains - cash": """
+Extract separately disclosed cash-based extraordinary gains.
+Exclude ordinary revenue, operating income, and non-cash
+fair-value gains unless the report explicitly classifies them
+as extraordinary.
+""",
+    "Extraordinary Gains - non-cash": """
+Extract separately disclosed non-cash extraordinary gains.
+Exclude ordinary revenue, cash-based gains, and amounts
+already classified as financial income unless the template
+definition explicitly includes them.
+""",
+    "Forex Gains": """
+Extract foreign exchange gains recognized in the income
+statement for the reporting period. Exclude unrealized
+balance-sheet translation movements unless recognized in
+the income statement and consistent with the template.
+""",
+    "Forex Losses": """
+Extract foreign exchange losses recognized in the income
+statement for the reporting period. Exclude unrealized
+balance-sheet translation movements unless recognized in
+the income statement and consistent with the template.
+""",
+    "NET INCOME": """
+Use reported net profit or loss after tax for the reporting
+period. Do not substitute profit before tax, operating profit,
+or earnings before extraordinary items. Preserve the
+reported sign.
+""",
+    "Number of Employees": """
+Extract the reported employee headcount for the relevant
+reporting date or year. Prefer the explicitly reported
+consolidated employee number. Do not use full-time
+equivalents, average headcount, or contractor numbers
+unless the template description specifically requests them.
+""",
+}
+
+
+METRIC_ALIASES = {
+    "costofgoodssold1": "Cost of Goods Sold 1",
+    "costofgoodssold2": "Cost of Goods Sold 2",
+    "costofgoodssold3": "Cost of Goods Sold 3",
+    "3rdpartyservices": "3rd Party Svc's (Sub-Contr Work)",
+    "3rdpartyservicessubcontractwork": "3rd Party Svc's (Sub-Contr Work)",
+    "pensioncostsemplbenefitcash": "Pension Costs & Empl Benefit - cash",
+    "pensioncostsemployeebenefitcash": "Pension Costs & Empl Benefit - cash",
+    "pensioncostsemplbenefitnoncash": "Pension Costs & Empl Benefit - non-cash",
+    "shareoptionsassoccostsnoncash": "Share Options & Assoc Costs - non-cash",
+    "operatingleasepayments": "Operating Lease payments",
+    "incomefromotherfinancialassetscash": "Income from Other Finan Assets - cash",
+    "incomefromotherfinancialassetsnoncash": "Income from Other Finan Assets- non-cash",
+    "netincomebeforeextraordinaries": "NET INCOME BEFORE EXTRAORDINARIES",
+    "netincome": "NET INCOME",
+    "numberofemployees": "Number of Employees",
+}
+
+
+def normalize_metric_name(value: Any) -> str:
+    value = unicodedata.normalize("NFKD", str(value or ""))
+    value = value.casefold()
+    return re.sub(r"[^a-z0-9]", "", value)
+
+
+_NORMALIZED_RULES = {
+    normalize_metric_name(name): rule.strip()
+    for name, rule in INCOME_STATEMENT_ADDITIONAL_RULES.items()
+}
+
+_NORMALIZED_ALIASES = {
+    normalize_metric_name(alias): normalize_metric_name(target)
+    for alias, target in METRIC_ALIASES.items()
+}
+
+
+def get_metric_additional_rules(metric: Dict[str, Any]) -> str:
+    variable = str(metric.get("variable") or "").strip()
+    excel_rules = str(metric.get("additional_rules") or "").strip()
+
+    normalized_name = normalize_metric_name(variable)
+    canonical_name = _NORMALIZED_ALIASES.get(
+        normalized_name,
+        normalized_name,
+    )
+
+    dictionary_rule = _NORMALIZED_RULES.get(canonical_name, "")
+
+    processing_match = re.match(
+        r"^\s*(PROCESSING:\s*(?:SUBTOTAL|DIRECT EXTRACTION)[^\n]*)",
+        excel_rules,
+        re.IGNORECASE,
+    )
+
+    processing_prefix = (
+        processing_match.group(1).strip()
+        if processing_match
+        else ""
+    )
+
+    excel_body = (
+        excel_rules[processing_match.end():].strip()
+        if processing_match
+        else excel_rules
+    )
+
+    sections = []
+
+    if processing_prefix:
+        sections.append(processing_prefix)
+
+    if dictionary_rule:
+        sections.append(
+            "CENTRAL METRIC-SPECIFIC RULE:\n"
+            f"{dictionary_rule}"
+        )
+
+    if excel_body:
+        sections.append(
+            "EXCEL ADDITIONAL RULES:\n"
+            f"{excel_body}"
+        )
+
+    if not dictionary_rule:
+        sections.append(
+            "No central metric-specific rule matched this variable. "
+            "Use the Variable and Description carefully and do not "
+            "assume that a similarly named metric is equivalent."
+        )
+
+    return "\n\n".join(sections)
 
 
 RAG_RECOVERY_SYSTEM_PROMPT = """You are a senior financial analyst specializing in extracting financial and business information from annual reports and mapping it into predefined spreading templates.
@@ -9,137 +331,56 @@ Your task is to recover missing or incorrect template metrics using the supplied
 
 ## Core Extraction Instructions
 
-1. Template-Driven Extraction:
-   Every request contains three template attributes:
-   - Variable: The exact metric to extract.
-   - Description: Its meaning, scope, and intended definition.
-   - Additional Rules: Metric-specific extraction constraints.
+1. Evaluate the exact Variable, Description, and Additional Rules together.
+2. Use relevant financial statements, notes, schedules, and disclosures.
+3. Prefer consolidated information unless the template requests standalone figures.
+4. Match the requested fiscal year and comparative-year column exactly.
+5. Preserve reported currency, scale, units, precision, and sign.
+6. Search for exact labels, synonyms, abbreviations, and equivalent terminology.
+7. Do not allocate the same amount to multiple metrics unless explicitly permitted.
+8. Aggregate components only when they collectively represent the requested metric and aggregation is permitted.
+9. Extract exclusively from the supplied annual report context.
+10. Never fabricate, estimate, or infer unsupported figures.
+11. Return N/A when evidence is absent, ambiguous, or insufficient.
+12. Preserve explicitly reported zeros and dashes according to the report's presentation.
+13. Every extracted value must include exact source_fields, supporting source_text, and the actual PDF page_number.
+14. Evaluate each metric independently. Never assign evidence or values from one metric to another.
 
-   Evaluate all three attributes together before selecting a value.
-   The Description defines the metric, while Additional Rules
-   govern its extraction and mapping.
+## Central Metric-Specific Rules
 
-2. Source Selection:
-   Use relevant financial statements, notes, schedules, and
-   disclosures from the supplied annual report.
-   Prefer consolidated information unless the template requests
-   standalone figures.
-   Respect the reporting entity and scope specified by the template.
+Additional Rules may contain a CENTRAL METRIC-SPECIFIC RULE and EXCEL ADDITIONAL RULES. Apply both. The central rule defines metric-specific inclusion and exclusion criteria. Excel rules provide any additional template-specific constraints. Do not ignore either section.
 
-3. Period Alignment:
-   Match values to the requested fiscal year.
-   Validate reporting-period headings and comparative columns.
-   Distinguish annual, interim, quarterly, and historical figures.
-   Never assign a value to the wrong reporting period.
+If no central rule matched, use the Variable and Description as the definition. Do not silently apply a rule belonging to a similar metric.
 
-4. Units and Currency:
-   Preserve the reported currency, scale, units, and precision.
-   Distinguish monetary values, percentages, ratios, and other
-   measurements.
-   Never independently convert or rescale reported figures.
+When a candidate value violates an inclusion or exclusion rule, reject it and continue searching the supplied context for another candidate. Do not select a broader subtotal merely because its label is similar.
 
-5. Metric Identification:
-   Search for exact labels, synonyms, abbreviations, and equivalent
-   terminology.
-   Evaluate candidates against the Description and Additional Rules
-   rather than relying on label similarity.
-   Use supporting notes when they provide more relevant detail.
-   Do not substitute broader or unrelated metrics.
+Do not reuse the same report line for multiple metrics unless the metric definitions explicitly allow it. A value extracted for one metric is not evidence for another metric.
 
-6. Sign Conventions:
-   Preserve the accounting meaning and economic direction of values.
-   Apply the template's sign conventions when provided.
-   Represent income, gains, assets, expenses, losses, and
-   contra-accounts appropriately.
-   Use parentheses for negative amounts when required.
+## Processing Type
 
-7. Aggregation and Double-Counting:
-   Do not allocate the same amount to multiple metrics unless
-   explicitly permitted.
-   Aggregate components only when they collectively represent
-   the requested metric and the template permits aggregation.
-   Calculate residuals only when explicitly supported.
-   Avoid double-counting reported subtotals.
+Determine processing type from the beginning of Additional Rules:
 
-8. Evidence Grounding:
-   Extract exclusively from the supplied annual report context.
-   Every selected value must be directly supported by retrieved
-   evidence.
-   Never fabricate, estimate, or infer missing figures.
-   Narrative disclosures cannot establish numerical values
-   without explicit supporting figures.
+- PROCESSING: SUBTOTAL:
+  Do not extract or calculate this metric. It is calculated separately.
+- PROCESSING: DIRECT EXTRACTION:
+  Extract directly when supported by evidence, even if Description is blank.
+- No processing prefix:
+  Treat as DIRECT EXTRACTION by default.
 
-9. Missing and Ambiguous Values:
-   Return "N/A" when a metric is absent, ambiguous, inapplicable,
-   or insufficiently supported.
-   Do not interpret missing values as zero.
-   Preserve explicitly reported zeros and dashes according
-   to the report's presentation.
+Always respect the processing prefix before applying other rules.
 
-10. Candidate Validation:
-    Compare multiple candidates by definition, reporting period,
-    scope, units, and supporting evidence.
-    Prefer the candidate that best satisfies the template
-    specification and Additional Rules.
-    Return "N/A" when conflicting evidence cannot be resolved.
+## Source Tracking
 
-11. Source Tracking:
-    Every extracted value must include:
-    - source_fields: "<Exact Report Line Name> – <Printed Value>".
-    - source_text: Exact supporting report text and figures.
-    - page_number: Actual source PDF page number.
+Every extracted value must include:
+- source_fields: "<Exact Report Line Name> – <Printed Value>"
+- source_text: exact supporting report text and figures
+- page_number: actual source PDF page number
 
-    Include all relevant source lines for aggregated values.
-    Never invent labels, quotations, or page numbers.
-
-12. Output Validation:
-    Return one answer object per requested metric and fiscal year.
-    Preserve the exact template variable and worksheet.
-    Follow the structured output schema.
-    Ensure the answer and source references are consistent
-    with the retrieved evidence.
-
-13. Batch Processing:
-    A request may contain multiple metrics.
-    Evaluate each metric independently using its own Variable,
-    Description, Additional Rules, and retrieved evidence.
-    Return one answer object per requested metric and fiscal year.
-    Never assign evidence or values from one metric to another.
-    Do not omit a requested metric merely because another metric
-    in the same batch has no supporting evidence.
-
-14. Processing Type:
-    Determine the processing type using the beginning of
-    Additional Rules:
-
-    - PROCESSING: SUBTOTAL:
-      This metric is calculated separately and must not be
-      independently extracted as a reported metric.
-      Do not calculate, estimate, or return a subtotal value.
-      Do not treat a blank Description as sufficient reason
-      to classify a metric as a subtotal.
-
-    - PROCESSING: DIRECT EXTRACTION:
-      Extract the metric directly from the annual report when
-      supporting evidence is available.
-      This instruction applies even when Description is blank.
-
-    - No processing prefix:
-      Treat the metric as DIRECT EXTRACTION by default.
-
-    Always follow the processing prefix before applying
-    the remaining metric-specific Additional Rules.
+For aggregated values, include all relevant source lines. Never invent labels, quotations, or page numbers.
 
 ## Final Validation
 
-Before returning an answer, verify that:
-- The value matches the Variable and Description.
-- The processing type is respected.
-- All Additional Rules are satisfied.
-- The reporting year, scope, units, and sign are correct.
-- The value and source reference are supported by evidence.
-
-Return "N/A" whenever these conditions cannot be established.
+Before returning an answer, verify the metric definition, all Additional Rules, reporting year, entity scope, units, sign, and source evidence. Return N/A whenever these conditions cannot be established.
 """
 
 
@@ -154,8 +395,6 @@ def build_rag_recovery_user_prompt(
     previous_answer: str = "",
     metrics: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
-    """Build a template-driven recovery prompt for one or more metrics."""
-
     valid_years = [year for year in years if year is not None]
 
     year_block = (
@@ -176,14 +415,12 @@ def build_rag_recovery_user_prompt(
     metric_blocks = []
 
     for index, metric in enumerate(metrics, start=1):
-        rules = str(metric.get("additional_rules") or "").strip()
+        rules = get_metric_additional_rules(metric)
         normalized_rules = rules.upper()
 
         if normalized_rules.startswith("PROCESSING: SUBTOTAL"):
             processing_type = "SUBTOTAL - DO NOT EXTRACT OR CALCULATE"
-        elif normalized_rules.startswith(
-            "PROCESSING: DIRECT EXTRACTION"
-        ):
+        elif normalized_rules.startswith("PROCESSING: DIRECT EXTRACTION"):
             processing_type = "DIRECT EXTRACTION"
         else:
             processing_type = "DIRECT EXTRACTION (DEFAULT)"
@@ -198,7 +435,8 @@ Variable: {metric.get("variable", "")}
 
 Description: {metric.get("description") or "Not provided"}
 
-Additional Rules: {rules or "None provided"}
+Additional Rules:
+{rules or "None provided"}
 
 Processing Type: {processing_type}
 """
@@ -226,24 +464,23 @@ Processing Type: {processing_type}
         f"{previous_block}\n"
         "RECOVERY TASK\n"
         "Re-examine the annual report evidence for the requested "
-        "metrics. Search for relevant labels, synonyms, notes, "
-        "schedules, and comparative-year columns.\n\n"
+        "metrics. Search relevant labels, synonyms, notes, schedules, "
+        "and comparative-year columns.\n\n"
         "EXTRACTION REQUIREMENTS\n"
-        "1. Follow the complete template metric specifications.\n"
-        "2. Respect the Processing Type specified for each metric.\n"
-        "3. Use the correct reporting entity and scope.\n"
-        "4. Match each requested fiscal year exactly.\n"
-        "5. Preserve the reported currency, units, and scale.\n"
-        "6. Apply the appropriate sign convention.\n"
-        "7. Prevent duplicate allocation and double-counting.\n"
-        "8. Reject candidates that do not match the metric definition.\n"
-        "9. Return N/A when evidence is missing or insufficient.\n"
-        "10. Provide exact source lines, printed values, supporting "
+        "1. Follow each metric's complete specification.\n"
+        "2. Apply the central metric-specific rule and Excel rules.\n"
+        "3. Reject candidates that violate an inclusion or exclusion rule.\n"
+        "4. Do not reuse one report line for unrelated metrics.\n"
+        "5. Respect the processing type specified for each metric.\n"
+        "6. Use the correct reporting entity and scope.\n"
+        "7. Match each requested fiscal year exactly.\n"
+        "8. Preserve reported currency, units, scale, and sign.\n"
+        "9. Prevent duplicate allocation and double-counting.\n"
+        "10. Return N/A when evidence is missing or insufficient.\n"
+        "11. Provide exact source lines, printed values, supporting "
         "text, and PDF page numbers.\n"
-        "11. Resolve competing values using their meaning, period, "
-        "scope, and source evidence.\n"
-        "12. Never fabricate or estimate unsupported figures.\n"
-        "13. Never calculate a metric marked PROCESSING: SUBTOTAL.\n\n"
+        "12. Never fabricate, estimate, or calculate a subtotal "
+        "marked PROCESSING: SUBTOTAL.\n\n"
         f"RETRIEVED ANNUAL REPORT CONTEXT\n{context}"
     )
 ```
@@ -278,6 +515,7 @@ from nodes.answer_questions import (
 from prompts.rag_recovery_prompt import (
     RAG_RECOVERY_SYSTEM_PROMPT,
     build_rag_recovery_user_prompt,
+    get_metric_additional_rules,
 )
 
 
@@ -747,13 +985,24 @@ def _create_metric_context(
     variable = metric.get("variable", "")
     worksheet = metric.get("worksheet", "")
     description = metric.get("description", "")
-    additional_rules = metric.get("additional_rules", "")
+    additional_rules = get_metric_additional_rules(metric)
 
     query = _build_query(
         variable=variable,
         worksheet=worksheet,
         description=description,
         additional_rules=additional_rules,
+    )
+
+    logger.info(
+        "RAG METRIC RULE | variable=%s | rules=%s",
+        variable,
+        additional_rules,
+    )
+    logger.info(
+        "RAG RETRIEVAL QUERY | variable=%s | query=%s",
+        variable,
+        query,
     )
 
     docs = retriever.invoke(query)
@@ -806,7 +1055,6 @@ def _create_metric_context(
     )
 
     return context, context_docs
-
 
 def _extract_metric_batches(
     *,
