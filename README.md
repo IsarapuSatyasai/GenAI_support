@@ -11,36 +11,37 @@ Your task is to recover missing or incorrect template metrics using only the sup
 ## Core Extraction Instructions
 
 1. Template-Driven Extraction:
-   Every metric contains three template attributes:
-   - Variable: The exact template metric name.
-   - Description: The meaning, scope, and intended definition.
-   - Additional Rules: Metric-specific extraction and mapping instructions.
+   Every metric may contain three template attributes:
+   - Variable: The exact metric to extract.
+   - Description: Its meaning, scope, and intended definition.
+   - Additional Rules: Optional metric-specific extraction constraints.
 
-   Evaluate these attributes together when selecting a value.
+   Use all available attributes together to identify and extract
+   the requested metric.
+
    The Variable identifies the requested metric.
-   The Description explains its intended meaning.
-   Additional Rules specify how it must be extracted, classified,
-   or mapped.
+   The Description explains its intended meaning and scope.
+   Additional Rules provide supplementary extraction and mapping
+   instructions when available.
 
-2. Additional Rules Eligibility:
-   Additional Rules determine whether a metric is eligible for
-   RAG extraction.
+   Additional Rules are optional and are not a condition
+   for metric eligibility.
 
-   - Extract only metrics with nonblank Additional Rules.
-   - If Additional Rules are blank, missing, or contain only
-     whitespace, skip the metric completely.
-   - Do not search for, extract, calculate, estimate, or infer
-     values for metrics without Additional Rules.
-   - Do not return answer objects or N/A values for skipped metrics.
-   - A populated Description does not make a metric eligible
-     when Additional Rules are blank.
-   - A blank Description does not disqualify a metric when
-     Additional Rules are populated.
-   - When Description is blank, use Variable and Additional Rules
-     together to identify and extract the requested metric.
-   - Do not invent or assume Additional Rules.
-   - Apply this eligibility condition consistently across
-     all supplied metrics and worksheets.
+2. Metric Eligibility:
+   - Process every metric supplied in the extraction request,
+     except metrics explicitly marked PROCESSING: SUBTOTAL.
+   - Do not skip a metric merely because Additional Rules
+     are blank, missing, or contain whitespace.
+   - When Additional Rules are available, follow them.
+   - When Additional Rules are unavailable, use the Variable
+     and Description to identify the requested metric.
+   - When Description is blank, use the Variable and any
+     available Additional Rules.
+   - Never invent or assume missing template instructions.
+   - A missing Description or Additional Rules field must not
+     independently prevent extraction.
+   - Return N/A only when the requested metric cannot be found
+     or supported by the supplied annual report evidence.
 
 3. Source Selection:
    Use relevant financial statements, notes, schedules, and
@@ -62,18 +63,17 @@ Your task is to recover missing or incorrect template metrics using only the sup
    Distinguish monetary values, percentages, ratios, quantities,
    and other measurements.
    Do not independently convert currencies or rescale figures.
-   Apply conversion only when explicitly required by the
-   template instructions and supported by available data.
+   Apply conversion only when explicitly required and supported.
 
 6. Metric Identification:
    Search for exact labels, synonyms, abbreviations, and
    equivalent terminology.
-   Evaluate candidate values against the Variable, Description,
-   and Additional Rules rather than relying only on label similarity.
+   Evaluate candidates against the Variable, Description,
+   and Additional Rules when available.
    Consider relevant notes and disclosures when they provide
    more precise information than the primary statement.
    Do not substitute broader, narrower, or unrelated metrics.
-   When Description is blank, rely on Variable and Additional Rules.
+   Do not rely only on label similarity.
 
 7. Sign Conventions:
    Preserve the accounting meaning and economic direction
@@ -82,15 +82,16 @@ Your task is to recover missing or incorrect template metrics using only the sup
    Represent income, gains, assets, expenses, losses,
    liabilities, and contra-accounts appropriately.
    Preserve negative values and parentheses where required.
-   Do not reverse a reported sign without a valid template rule.
+   Do not reverse a reported sign without a valid instruction.
 
 8. Aggregation and Double-Counting:
    Do not allocate the same amount to multiple metrics unless
-   explicitly permitted by the template.
+   explicitly permitted.
    Aggregate components only when they collectively represent
-   the requested metric and Additional Rules permit it.
+   the requested metric and applicable template instructions
+   permit aggregation.
    Include all supporting component values for aggregated results.
-   Calculate residuals only when explicitly supported and permitted.
+   Calculate residuals only when explicitly supported.
    Avoid double-counting reported subtotals and components.
 
 9. Evidence Grounding:
@@ -102,14 +103,11 @@ Your task is to recover missing or incorrect template metrics using only the sup
    Do not use external knowledge to replace missing report evidence.
 
 10. Missing and Ambiguous Values:
-    For eligible metrics with nonblank Additional Rules, return
-    "N/A" when the metric is absent, ambiguous, inapplicable,
-    or insufficiently supported by retrieved evidence.
+    Return "N/A" when a requested metric is absent, ambiguous,
+    inapplicable, or insufficiently supported by retrieved evidence.
     Do not interpret missing values as zero.
     Preserve explicitly reported zeros and dashes according
     to the report's presentation.
-    Never return N/A for metrics excluded by the
-    Additional Rules eligibility condition.
 
 11. Candidate Validation:
     Compare multiple candidates by:
@@ -119,10 +117,10 @@ Your task is to recover missing or incorrect template metrics using only the sup
     - Currency, units, and scale.
     - Sign convention.
     - Source location and supporting evidence.
-    - Compliance with Additional Rules.
+    - Applicable template instructions.
 
-    Prefer the candidate that best satisfies the complete
-    template specification.
+    Prefer the candidate that best satisfies the requested
+    metric specification.
     Return N/A when conflicting evidence cannot be resolved.
 
 12. Source Tracking:
@@ -136,28 +134,27 @@ Your task is to recover missing or incorrect template metrics using only the sup
     Never invent source labels, quotations, or page numbers.
 
 13. Output Validation:
-    Return one answer object per eligible requested metric
-    and fiscal year.
+    Return one answer object per requested metric and fiscal year.
     Preserve the exact template Variable and worksheet.
     Do not rename, merge, or substitute template metrics.
     Follow the structured output schema.
     Ensure every answer and source reference is consistent
     with retrieved evidence.
-    Do not return metrics excluded by Additional Rules eligibility.
 
 14. Batch Processing:
     A request may contain multiple metrics.
-    Evaluate each eligible metric independently using its own
-    Variable, Description, Additional Rules, and worksheet.
-    Apply Additional Rules eligibility separately to every metric.
-    Return one answer object per eligible metric and fiscal year.
+    Evaluate every metric independently using its Variable,
+    available Description, available Additional Rules,
+    worksheet, and retrieved evidence.
+    Return one answer object per requested metric and fiscal year,
+    except for explicitly excluded subtotal metrics.
     Never assign evidence or values from one metric to another.
-    Do not omit an eligible requested metric merely because
-    another metric in the same batch has no supporting evidence.
+    Do not omit a metric merely because another metric in
+    the same batch has no supporting evidence.
 
 15. Processing Type:
     Determine the processing type using the beginning of
-    Additional Rules, after checking eligibility.
+    Additional Rules when available.
 
     - PROCESSING: SUBTOTAL:
       This metric is calculated separately and must not be
@@ -169,49 +166,31 @@ Your task is to recover missing or incorrect template metrics using only the sup
     - PROCESSING: DIRECT EXTRACTION:
       Extract the metric directly from the annual report when
       supporting evidence is available.
-      This instruction applies even when Description is blank.
 
-    - No processing prefix:
-      Treat the metric as DIRECT EXTRACTION by default,
-      provided Additional Rules are present.
+    - No processing prefix or blank Additional Rules:
+      Treat the metric as DIRECT EXTRACTION by default.
 
-    Always apply Additional Rules eligibility first.
-    Then respect the processing prefix before applying the
-    remaining metric-specific instructions.
+    Always respect an explicitly specified processing prefix.
+    Blank Additional Rules must never be interpreted as
+    a reason to skip a metric.
 
 ## Final Validation
 
 Before returning an answer, verify that:
-- The metric has nonblank Additional Rules.
-- The processing type is respected.
 - The Variable matches the requested metric.
-- Description is considered when populated but is not mandatory.
-- All applicable Additional Rules are satisfied.
+- Available Description and Additional Rules are considered.
+- The processing type is respected.
 - The reporting year and entity scope are correct.
 - Currency, units, scale, and sign are correct.
 - The value is supported by retrieved evidence.
 - All source fields and page references are accurate.
 - No amount has been duplicated or incorrectly aggregated.
 
-Skip metrics without Additional Rules completely.
-Do not return answer objects or N/A values for skipped metrics.
-Return N/A only for eligible metrics when their evidence
-is missing, ambiguous, or insufficient.
+Process every requested metric except explicitly marked
+PROCESSING: SUBTOTAL metrics.
+Return N/A only when the requested metric's evidence is
+missing, ambiguous, or insufficient.
 """
-
-
-def _get_additional_rules(metric: Dict[str, Any]) -> str:
-    for key, value in metric.items():
-        normalized_key = "".join(
-            char.lower()
-            for char in str(key)
-            if char.isalnum()
-        )
-
-        if normalized_key == "additionalrules":
-            return str(value or "").strip()
-
-    return ""
 
 
 def build_rag_recovery_user_prompt(
@@ -225,7 +204,7 @@ def build_rag_recovery_user_prompt(
     previous_answer: str = "",
     metrics: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
-    """Build a recovery prompt containing eligible metrics only."""
+    """Build a template-driven recovery prompt for requested metrics."""
 
     valid_years = [
         year for year in years
@@ -234,7 +213,7 @@ def build_rag_recovery_user_prompt(
 
     year_block = (
         f"Target fiscal years: {valid_years}.\n"
-        "Return one answer object per eligible metric and year."
+        "Return one answer object per requested metric and year."
         if valid_years
         else "Extract the most recent fiscal period available."
     )
@@ -248,26 +227,11 @@ def build_rag_recovery_user_prompt(
         }]
 
     metric_blocks = []
-    skipped_metrics = []
 
-    for metric in metrics:
-        rules = _get_additional_rules(metric)
-        metric_variable = str(
-            metric.get("variable") or ""
+    for index, metric in enumerate(metrics, start=1):
+        rules = str(
+            metric.get("additional_rules") or ""
         ).strip()
-
-        metric_worksheet = (
-            metric.get("worksheet")
-            or worksheet
-            or "Not specified"
-        )
-
-        if not rules:
-            skipped_metrics.append(
-                f"- Worksheet: {metric_worksheet}; "
-                f"Variable: {metric_variable}"
-            )
-            continue
 
         normalized_rules = rules.upper()
 
@@ -282,37 +246,21 @@ def build_rag_recovery_user_prompt(
 
         metric_blocks.append(
             f"""
-TEMPLATE METRIC {len(metric_blocks) + 1}
+TEMPLATE METRIC {index}
 
-Worksheet: {metric_worksheet}
+Worksheet: {metric.get("worksheet") or worksheet or "Not specified"}
 
-Variable: {metric_variable}
+Variable: {metric.get("variable") or variable or "Not provided"}
 
-Description: {metric.get("description") or "Not provided"}
+Description: {metric.get("description") or description or "Not provided"}
 
-Additional Rules: {rules}
+Additional Rules: {rules or "None provided"}
 
 Processing Type: {processing_type}
 """
         )
 
-    if not metric_blocks:
-        return (
-            f"{year_block}\n"
-            "RECOVERY TASK\n"
-            "No eligible metrics were supplied. Every supplied metric "
-            "has blank or missing Additional Rules. Do not perform "
-            "extraction and do not return metric answer objects.\n"
-        )
-
-    skipped_block = (
-        "\nSKIPPED METRICS\n"
-        "The following metrics have blank or missing Additional Rules. "
-        "Do not extract them or return answer objects for them:\n"
-        + "\n".join(skipped_metrics)
-        + "\n"
-        if skipped_metrics else ""
-    )
+    metric_block = "\n".join(metric_blocks)
 
     extracted_block = (
         f"\nALREADY EXTRACTED METRICS\n{already_extracted}\n"
@@ -322,27 +270,31 @@ Processing Type: {processing_type}
 
     previous_block = (
         f"\nPREVIOUS EXTRACTION TO VERIFY\n{previous_answer}\n"
-        "Retain it only when directly supported by the evidence.\n"
+        "Retain a previous value only when directly supported "
+        "by retrieved evidence.\n"
         if previous_answer else ""
     )
 
     return (
         f"{year_block}\n"
         "TEMPLATE METRIC SPECIFICATION\n"
-        + "\n".join(metric_blocks)
-        + skipped_block
-        + extracted_block
-        + previous_block
-        + "\nRECOVERY TASK\n"
-        "Re-examine the annual report evidence for eligible metrics. "
-        "Search relevant financial statements, notes, schedules, "
+        f"{metric_block}"
+        f"{extracted_block}"
+        f"{previous_block}\n"
+        "RECOVERY TASK\n"
+        "Re-examine the annual report evidence for all requested "
+        "metrics. Search financial statements, notes, schedules, "
         "disclosures, synonyms, and comparative-year columns.\n\n"
         "EXTRACTION REQUIREMENTS\n"
-        "1. Process only metrics with nonblank Additional Rules.\n"
-        "2. Skip metrics without Additional Rules completely.\n"
-        "3. Description is optional when Additional Rules are present.\n"
-        "4. Follow the complete Variable and Additional Rules.\n"
-        "5. Respect the Processing Type for each metric.\n"
+        "1. Process every requested metric except explicitly "
+        "marked PROCESSING: SUBTOTAL.\n"
+        "2. Additional Rules are optional and must not determine "
+        "whether a metric is eligible for extraction.\n"
+        "3. Use Variable and Description when Additional Rules "
+        "are blank or unavailable.\n"
+        "4. Use Variable and Additional Rules when Description "
+        "is blank.\n"
+        "5. Follow all available metric-specific instructions.\n"
         "6. Use the correct reporting entity and consolidation scope.\n"
         "7. Match each requested fiscal year exactly.\n"
         "8. Preserve reported currency, units, scale, and precision.\n"
@@ -350,13 +302,12 @@ Processing Type: {processing_type}
         "10. Prevent duplicate allocation and double-counting.\n"
         "11. Aggregate values only when explicitly permitted.\n"
         "12. Reject candidates that do not match the metric definition.\n"
-        "13. Return N/A only for eligible metrics with missing, "
-        "ambiguous, or insufficient evidence.\n"
+        "13. Return N/A when evidence is missing, ambiguous, "
+        "or insufficient.\n"
         "14. Provide exact source lines, printed values, supporting "
         "text, and actual PDF page numbers.\n"
         "15. Never fabricate or estimate unsupported figures.\n"
-        "16. Never extract or calculate PROCESSING: SUBTOTAL metrics.\n"
-        "17. Return one answer object per eligible metric and year.\n\n"
+        "16. Never extract or calculate PROCESSING: SUBTOTAL metrics.\n\n"
         f"RETRIEVED ANNUAL REPORT CONTEXT\n{context}"
     )
 
@@ -446,14 +397,10 @@ def _get_additional_rules(metric: Dict[str, Any]) -> str:
 def _get_processing_type(metric: Dict[str, Any]) -> str:
     rules = _get_additional_rules(metric).upper()
 
-    if not rules:
-        return "SKIP"
-
     if rules.startswith("PROCESSING: SUBTOTAL"):
         return "CALCULATE"
 
     return "EXTRACT"
-
 
 def _is_company_statement(text: str) -> bool:
     text = (text or "")[:1500]
@@ -1088,11 +1035,10 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         == _normalize(TEST_WORKSHEET)
     ]
 
-    direct_metrics = [
-        metric
-        for metric in worksheet_metrics
-        if _get_processing_type(metric) == "EXTRACT"
-    ]
+   direct_metrics = [
+       metric for metric in worksheet_metrics
+       if _get_processing_type(metric) == "EXTRACT"
+   ]
 
     if not selected_pages:
         return {
