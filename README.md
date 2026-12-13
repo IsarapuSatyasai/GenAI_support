@@ -371,6 +371,7 @@ Processing Type: {processing_type}
 ### RAG_RECOVERY_NODE
 ```python
   
+
 from functools import lru_cache
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
@@ -420,42 +421,43 @@ COMPANY_RE = re.compile(
     re.IGNORECASE,
 )
 
-
-def _filter_test_worksheet(metrics):
-    if not TEST_WORKSHEET:
-        return metrics
-
-    return [
-        metric for metric in metrics
-        if _normalize(metric.get("worksheet", ""))
-        == _normalize(TEST_WORKSHEET)
-    ]
-
-
-def _get_processing_type(metric: Dict[str, Any]) -> str:
-    rules = str(metric.get("additional_rules") or "").strip().upper()
-
-    if rules.startswith("PROCESSING: SUBTOTAL"):
-        return "CALCULATE"
-
-    if rules.startswith("PROCESSING: DIRECT EXTRACTION"):
-        return "EXTRACT"
-
-    return "EXTRACT"
-
-
-def _safe_int(value: Any, default: int = 0) -> int:
-    try:
-        number = float(value)
-        return default if not math.isfinite(number) else int(number)
-    except (TypeError, ValueError):
-        return default
+PRIMARY_STATEMENT_RE = re.compile(
+    r"^consolidated\s+(?:(?:statements?\s+of\s+)?"
+    r"(?:comprehensive\s+income|income|profit\s+(?:and|or)\s+loss|"
+    r"financial\s+position|cash\s*flows?|changes\s+in\s+equity)"
+    r"|balance\s+sheets?)\b",
+    re.IGNORECASE,
+)
 
 
 def _normalize(value: Any) -> str:
     return " ".join(
         unicodedata.normalize("NFKC", str(value or "")).split()
     ).casefold()
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        number = float(value)
+        return int(number) if math.isfinite(number) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _metric_key(metric: Dict[str, Any]) -> tuple:
+    return (
+        _normalize(metric.get("variable")),
+        _normalize(metric.get("worksheet")),
+    )
+
+
+def _get_page_text(page: Dict[str, Any]) -> str:
+    return str(
+        page.get("text")
+        or page.get("content")
+        or page.get("page_content")
+        or ""
+    )
 
 
 def _is_company_statement(text: str) -> bool:
@@ -466,19 +468,21 @@ def _is_company_statement(text: str) -> bool:
     )
 
 
-def _filter_consolidated_pages(
-    pages: List[Dict[str, Any]],
-) -> List[Dict[str, Any]]:
-    return [
-        page
-        for page in pages
-        if not _is_company_statement(
-            page.get("text")
-            or page.get("content")
-            or page.get("page_content")
-            or ""
-        )
-    ]
+def _is_primary_statement(text: str) -> bool:
+    first_line = next(
+        (line.strip() for line in text.splitlines() if line.strip()),
+        "",
+    )
+    return bool(PRIMARY_STATEMENT_RE.match(first_line))
+
+
+def _get_processing_type(metric: Dict[str, Any]) -> str:
+    rules = str(metric.get("additional_rules") or "").strip().upper()
+
+    if rules.startswith("PROCESSING: SUBTOTAL"):
+        return "CALCULATE"
+
+    return "EXTRACT"
 
 
 def _empty_answer(metric: Dict[str, Any]) -> Dict[str, Any]:
@@ -498,63 +502,16 @@ def _empty_answer(metric: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _primary_statement_docs(
-    pages: List[Dict[str, Any]],
-) -> List[Document]:
-    title_pattern = re.compile(
-        r"^consolidated\s+(?:(?:statements?\s+of\s+)?"
-        r"(?:comprehensive\s+income|income|profit\s+(?:and|or)\s+loss|"
-        r"financial\s+position|cash\s*flows?|changes\s+in\s+equity)"
-        r"|balance\s+sheets?)\b",
-        re.IGNORECASE,
-    )
+def _filter_test_worksheet(
+    metrics: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    if not TEST_WORKSHEET:
+        return metrics
 
-    docs = []
-    seen_pages = set()
-
-    for page in pages:
-        text = (
-            page.get("text")
-            or page.get("content")
-            or page.get("page_content")
-            or ""
-        )
-
-        if not text.strip() or _is_company_statement(text):
-            continue
-
-        lines = [
-            line.strip()
-            for line in text.splitlines()
-            if line.strip()
-        ]
-
-        page_number = _safe_int(
-            page.get("page_number", page.get("page")),
-            -1,
-        )
-
-        if (
-            not lines
-            or not title_pattern.match(lines[0])
-            or page_number in seen_pages
-        ):
-            continue
-
-        seen_pages.add(page_number)
-
-        docs.append(
-            Document(
-                page_content=text,
-                metadata={
-                    "page_number": page_number,
-                    "is_primary": True,
-                    "is_company": False,
-                },
-            )
-        )
-
-    return docs
+    return [
+        metric for metric in metrics
+        if _normalize(metric.get("worksheet")) == _normalize(TEST_WORKSHEET)
+    ]
 
 
 def _build_inmemory_index(
@@ -570,70 +527,62 @@ def _build_inmemory_index(
         separators=["\n\n", "\n", ". ", " ", ""],
     )
 
-    docs = []
+    documents = []
 
     for page in pages:
-        text = (
-            page.get("text")
-            or page.get("content")
-            or page.get("page_content")
-            or ""
-        )
+        text = _get_page_text(page)
 
         if not text.strip() or _is_company_statement(text):
             continue
 
+        page_number = _safe_int(
+            page.get("page_number", page.get("page")),
+            -1,
+        )
+
         metadata = {
-            "page_number": _safe_int(
-                page.get("page_number", page.get("page")),
-                -1,
-            ),
-            "is_company": False,
+            "page_number": page_number,
+            "is_primary": _is_primary_statement(text),
             "categories": ",".join(page.get("categories") or []),
         }
 
         if len(text) <= page_char_limit:
-            docs.append(
+            documents.append(
                 Document(
                     page_content=text,
                     metadata=metadata,
                 )
             )
         else:
-            docs.extend(
+            documents.extend(
                 splitter.create_documents(
                     [text],
                     metadatas=[metadata],
                 )
             )
 
-    if not docs:
+    if not documents:
         return None
 
     return Chroma.from_documents(
-        docs,
+        documents,
         embedding_model,
-        ids=[f"doc_{i:06d}" for i in range(len(docs))],
+        ids=[f"doc_{index:06d}" for index in range(len(documents))],
         collection_name=f"rag_recovery_{uuid4().hex}",
     )
 
 
-def _build_query(
-    variable: str,
-    worksheet: str,
-    description: str,
-    additional_rules: str,
-) -> str:
+def _build_query(metric: Dict[str, Any]) -> str:
     return " ".join(
-        part.strip()
-        for part in (
-            variable,
-            worksheet.replace("_", " "),
-            description,
-            additional_rules,
+        str(metric.get(field) or "").strip()
+        for field in (
+            "variable",
+            "worksheet",
+            "description",
+            "additional_rules",
         )
-        if part and part.strip()
-    )
+        if str(metric.get(field) or "").strip()
+    ).replace("_", " ")
 
 
 @lru_cache(maxsize=2)
@@ -647,38 +596,30 @@ def _rerank(
     settings: Any,
     top_n: int,
 ) -> List[Document]:
-    docs = [
-        doc for doc in docs
-        if not _is_company_statement(doc.page_content)
-    ]
-
     if not docs:
         return []
 
+    if not getattr(settings, "rag_rerank_enabled", True):
+        return docs[:top_n]
+
     try:
         model = _reranker(settings.rag_rerank_model)
-
-        scores = model.predict([
-            (query, doc.page_content)
-            for doc in docs
-        ])
+        scores = model.predict(
+            [(query, doc.page_content) for doc in docs]
+        )
 
         ranked = sorted(
             zip(scores, docs),
             key=lambda item: (
                 -float(item[0]),
-                _safe_int(item[1].metadata.get("page_number")),
+                _safe_int(item[1].metadata.get("page_number"), -1),
             ),
         )
 
-        return [
-            doc for _, doc in ranked[:top_n]
-        ]
+        return [doc for _, doc in ranked[:top_n]]
 
     except Exception:
-        logger.exception(
-            "Reranking failed; using retrieval order."
-        )
+        logger.exception("Reranking failed; using retrieval order.")
         return docs[:top_n]
 
 
@@ -705,16 +646,17 @@ def _format_already_extracted(
             except (TypeError, ValueError):
                 confidence = 0.0
 
-            if confidence >= 0.85 and item.get("rag_extracted") == "Yes":
+            if (
+                confidence >= 0.85
+                and item.get("rag_extracted") == "Yes"
+            ):
                 entries.append(
-                    f"{item['variable']}={answer}"
+                    f"{item.get('variable', '')}={answer}"
                 )
 
         if entries:
             label = str(year) if year is not None else "Latest"
-            lines.append(
-                f"{label}: " + "; ".join(entries)
-            )
+            lines.append(f"{label}: " + "; ".join(entries))
 
     return "\n".join(lines)
 
@@ -723,6 +665,9 @@ def _format_source_fields(
     fields: Any,
     answer: str,
 ) -> List[str]:
+    if isinstance(fields, str):
+        fields = [fields]
+
     result = [
         str(field).strip()
         for field in (fields or [])
@@ -731,9 +676,8 @@ def _format_source_fields(
 
     clean_answer = str(answer or "").strip().strip("()-")
 
-    if len(result) == 1 and clean_answer:
-        if not re.search(r"\d", result[0]):
-            result[0] = f"{result[0]} – {clean_answer}"
+    if len(result) == 1 and clean_answer and not re.search(r"\d", result[0]):
+        result[0] = f"{result[0]} – {clean_answer}"
 
     return result
 
@@ -776,8 +720,7 @@ def _apply_match(
         return
 
     if (
-        _normalize(getattr(match, "variable", ""))
-        != _normalize(variable)
+        _normalize(getattr(match, "variable", "")) != _normalize(variable)
         or _normalize(getattr(match, "worksheet", ""))
         != _normalize(worksheet)
     ):
@@ -813,18 +756,26 @@ def _apply_match(
         return
 
     try:
-        confidence = float(
-            getattr(match, "confidence", 0) or 0
-        )
+        confidence = float(getattr(match, "confidence", 0) or 0)
         if not math.isfinite(confidence):
             confidence = 0.0
     except (TypeError, ValueError):
         confidence = 0.0
 
+    retrieved_chunks = [
+        {
+            "page_number": _safe_int(
+                doc.metadata.get("page_number"),
+                -1,
+            ),
+            "content": doc.page_content,
+        }
+        for doc in retrieved_docs
+    ]
+
     for item in answers_by_year[year]:
         if (
-            _normalize(item.get("variable")) == _normalize(variable)
-            and _normalize(item.get("worksheet")) == _normalize(worksheet)
+            _metric_key(item) == _metric_key(metric)
             and item.get("answer") == "N/A"
         ):
             item.update({
@@ -844,16 +795,7 @@ def _apply_match(
                     source_link,
                 ),
                 "rag_extracted": "Yes",
-                "retrieved_chunks": [
-                    {
-                        "page_number": _safe_int(
-                            doc.metadata.get("page_number"),
-                            -1,
-                        ),
-                        "content": doc.page_content,
-                    }
-                    for doc in retrieved_docs
-                ],
+                "retrieved_chunks": retrieved_chunks,
             })
             break
 
@@ -861,72 +803,44 @@ def _apply_match(
 def _create_metric_context(
     metric: Dict[str, Any],
     retriever: Any,
-    primary_docs: List[Document],
     settings: Any,
     rerank_top_n: int,
-) -> tuple[str, List[Document]]:
-    variable = metric.get("variable", "")
-    worksheet = metric.get("worksheet", "")
-    description = metric.get("description", "")
-    additional_rules = metric.get("additional_rules", "")
-
-    query = _build_query(
-        variable=variable,
-        worksheet=worksheet,
-        description=description,
-        additional_rules=additional_rules,
-    )
-
+) -> tuple:
+    query = _build_query(metric)
     docs = retriever.invoke(query)
 
-    if getattr(settings, "rag_rerank_enabled", True):
-        docs = _rerank(
-            docs,
-            query,
-            settings,
-            rerank_top_n,
-        )
-    else:
-        docs = docs[:rerank_top_n]
+    docs = _rerank(
+        docs=docs,
+        query=query,
+        settings=settings,
+        top_n=rerank_top_n,
+    )
 
-    primary_pages = {
-        doc.metadata.get("page_number")
-        for doc in primary_docs
-    }
-
-    context_docs = list(primary_docs)
-    seen = {
-        (
-            doc.metadata.get("page_number"),
-            doc.page_content,
-        )
-        for doc in primary_docs
-    }
+    unique_docs = []
+    seen = set()
 
     for doc in docs:
         if _is_company_statement(doc.page_content):
             continue
 
-        page_number = doc.metadata.get("page_number")
-
-        if page_number in primary_pages:
-            continue
-
-        key = (page_number, doc.page_content)
+        key = (
+            doc.metadata.get("page_number"),
+            doc.page_content,
+        )
 
         if key in seen:
             continue
 
-        context_docs.append(doc)
         seen.add(key)
+        unique_docs.append(doc)
 
     context = "\n\n".join(
         f"[Page {doc.metadata.get('page_number', '?')}]\n"
         f"{doc.page_content}"
-        for doc in context_docs
+        for doc in unique_docs
     )
 
-    return context, context_docs
+    return context, unique_docs
 
 
 def _extract_metric_batches(
@@ -935,7 +849,6 @@ def _extract_metric_batches(
     years: List[Any],
     answers_by_year: Dict[Any, List[Dict[str, Any]]],
     vectorstore: Chroma,
-    primary_docs: List[Document],
     structured_llm: Any,
     settings: Any,
     source_link: str,
@@ -946,28 +859,27 @@ def _extract_metric_batches(
     retriever = vectorstore.as_retriever(
         search_kwargs={"k": retrieve_k}
     )
+
     batch_size = max(
         _safe_int(getattr(settings, "rag_batch_size", 4), 4),
         1,
     )
 
-    batches = [
-        metrics[index:index + batch_size]
-        for index in range(0, len(metrics), batch_size)
-    ]
+    for batch_start in range(0, len(metrics), batch_size):
+        batch_number = batch_start // batch_size + 1
+        batch = metrics[batch_start:batch_start + batch_size]
 
-    for batch_number, batch in enumerate(batches, start=1):
         batch_contexts = []
         metric_context_docs = {}
+        batch_metrics = []
 
-        try:
-            for metric in batch:
-                variable = metric.get("variable", "")
+        for metric in batch:
+            variable = metric.get("variable", "")
 
+            try:
                 context, context_docs = _create_metric_context(
                     metric=metric,
                     retriever=retriever,
-                    primary_docs=primary_docs,
                     settings=settings,
                     rerank_top_n=rerank_top_n,
                 )
@@ -978,12 +890,9 @@ def _extract_metric_batches(
                     )
                     continue
 
-                metric_context_docs[
-                    (
-                        _normalize(metric.get("variable")),
-                        _normalize(metric.get("worksheet")),
-                    )
-                ] = context_docs
+                key = _metric_key(metric)
+                metric_context_docs[key] = context_docs
+                batch_metrics.append(metric)
 
                 batch_contexts.append(
                     f"""
@@ -994,40 +903,39 @@ WORKSHEET: {metric.get("worksheet", "")}
 """
                 )
 
-            if not batch_contexts:
-                continue
-
-            batch_metrics = [
-                metric for metric in batch
-                if (
-                    _normalize(metric.get("variable")),
-                    _normalize(metric.get("worksheet")),
-                ) in metric_context_docs
-            ]
-
-            combined_context = "\n\n".join(batch_contexts)
-
-            worksheets = {
-                metric.get("worksheet", "")
-                for metric in batch_metrics
-            }
-
-            already_extracted = "\n".join(
-                _format_already_extracted(
-                    answers_by_year,
-                    worksheet,
+            except Exception as exc:
+                errors.append(
+                    f"Retrieval failed for '{variable}': {exc}"
                 )
-                for worksheet in worksheets
-            )
+                logger.exception(
+                    "Retrieval failed for metric %s.",
+                    variable,
+                )
 
-            prompt = build_rag_recovery_user_prompt(
-                variable="",
-                years=years,
-                context=combined_context,
-                already_extracted=already_extracted,
-                metrics=batch_metrics,
-            )
+        if not batch_metrics:
+            continue
 
+        combined_context = "\n\n".join(batch_contexts)
+
+        worksheets = {
+            metric.get("worksheet", "")
+            for metric in batch_metrics
+        }
+
+        already_extracted = "\n".join(
+            _format_already_extracted(answers_by_year, worksheet)
+            for worksheet in worksheets
+        )
+
+        prompt = build_rag_recovery_user_prompt(
+            variable="",
+            years=years,
+            context=combined_context,
+            already_extracted=already_extracted,
+            metrics=batch_metrics,
+        )
+
+        try:
             logger.info(
                 "Processing RAG batch %s with %s metrics.",
                 batch_number,
@@ -1054,10 +962,7 @@ WORKSHEET: {metric.get("worksheet", "")}
                 metric = next(
                     (
                         item for item in batch_metrics
-                        if (
-                            _normalize(item.get("variable")),
-                            _normalize(item.get("worksheet")),
-                        ) == match_key
+                        if _metric_key(item) == match_key
                     ),
                     None,
                 )
@@ -1084,12 +989,12 @@ WORKSHEET: {metric.get("worksheet", "")}
         except Exception as exc:
             batch_variables = [
                 metric.get("variable", "")
-                for metric in batch
+                for metric in batch_metrics
             ]
 
             errors.append(
-                f"RAG recovery failed for batch "
-                f"{batch_number} ({', '.join(batch_variables)}): {exc}"
+                f"RAG recovery failed for batch {batch_number} "
+                f"({', '.join(batch_variables)}): {exc}"
             )
 
             logger.exception(
@@ -1104,15 +1009,18 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     selected_pages = sorted(
         state.get("selected_pages", []) or [],
         key=lambda page: _safe_int(
-            page.get("page_number", page.get("page"))
+            page.get("page_number", page.get("page)),
+            -1,
         ),
     )
 
-    selected_pages = _filter_consolidated_pages(
-        selected_pages
-    )
-
     errors = list(state.get("errors", []) or [])
+
+    selected_pages = [
+        page for page in selected_pages
+        if _get_page_text(page).strip()
+        and not _is_company_statement(_get_page_text(page))
+    ]
 
     if not selected_pages:
         empty = [
@@ -1159,10 +1067,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
             "original_answers": answers,
             "answers": answers,
             "answers_by_year": answers_by_year,
-            "years": [
-                year for year in years
-                if year is not None
-            ],
+            "years": [year for year in years if year is not None],
             "errors": errors,
             "use_rag": False,
         }
@@ -1181,10 +1086,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         logger.info(
             "Skipping direct extraction for %s subtotal metrics: %s",
             len(subtotal_metrics),
-            [
-                metric.get("variable")
-                for metric in subtotal_metrics
-            ],
+            [metric.get("variable") for metric in subtotal_metrics],
         )
 
     if not direct_metrics:
@@ -1195,10 +1097,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
             "original_answers": answers,
             "answers": answers,
             "answers_by_year": answers_by_year,
-            "years": [
-                year for year in years
-                if year is not None
-            ],
+            "years": [year for year in years if year is not None],
             "errors": errors,
             "use_rag": False,
         }
@@ -1223,14 +1122,8 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         vectorstore = _build_inmemory_index(
             pages=selected_pages,
             embedding_model=embedding_model,
-            chunk_size=_safe_int(
-                settings.rag_chunk_size,
-                2000,
-            ),
-            chunk_overlap=_safe_int(
-                settings.rag_chunk_overlap,
-                200,
-            ),
+            chunk_size=_safe_int(settings.rag_chunk_size, 2000),
+            chunk_overlap=_safe_int(settings.rag_chunk_overlap, 200),
             page_char_limit=_safe_int(
                 getattr(settings, "rag_page_char_limit", 4000),
                 4000,
@@ -1238,9 +1131,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         )
 
         if vectorstore is None:
-            raise ValueError(
-                "Unable to build the RAG index."
-            )
+            raise ValueError("Unable to build the RAG index.")
 
         llm = create_llm(
             azure_deployment=settings.rag_llm_model,
@@ -1253,14 +1144,10 @@ def rag_recovery(state: FinancialGraphState) -> dict:
                 seed=42,
             )
         except Exception:
-            llm = llm.bind(
-                temperature=0.0
-            )
+            llm = llm.bind(temperature=0.0)
 
         structured_llm = (
-            llm.with_structured_output(
-                MultiYearExtractionResponse
-            )
+            llm.with_structured_output(MultiYearExtractionResponse)
             .with_retry(
                 wait_exponential_jitter=True,
                 stop_after_attempt=3,
@@ -1268,9 +1155,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         )
 
     except Exception as exc:
-        logger.exception(
-            "RAG initialization failed"
-        )
+        logger.exception("RAG initialization failed.")
 
         return {
             "errors": errors + [
@@ -1279,22 +1164,11 @@ def rag_recovery(state: FinancialGraphState) -> dict:
             "use_rag": False,
         }
 
-    primary_docs = _primary_statement_docs(
-        selected_pages
-    )
-
     retrieve_k = max(
-        _safe_int(
-            settings.rag_similarity_top_k,
-            10,
-        )
+        _safe_int(settings.rag_similarity_top_k, 10)
         * max(
             _safe_int(
-                getattr(
-                    settings,
-                    "rag_retrieve_multiplier",
-                    1,
-                ),
+                getattr(settings, "rag_retrieve_multiplier", 1),
                 1,
             ),
             1,
@@ -1303,10 +1177,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     )
 
     rerank_top_n = max(
-        _safe_int(
-            settings.rag_rerank_top_n,
-            8,
-        ),
+        _safe_int(settings.rag_rerank_top_n, 8),
         1,
     )
 
@@ -1315,7 +1186,6 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         years=years,
         answers_by_year=answers_by_year,
         vectorstore=vectorstore,
-        primary_docs=primary_docs,
         structured_llm=structured_llm,
         settings=settings,
         source_link=source_link,
@@ -1331,13 +1201,11 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         "original_answers": answers,
         "answers": answers,
         "answers_by_year": answers_by_year,
-        "years": [
-            year for year in years
-            if year is not None
-        ],
+        "years": [year for year in years if year is not None],
         "errors": errors,
         "use_rag": True,
         "rag_collection_name": "in-memory-chroma",
     }
+
 
 ```
