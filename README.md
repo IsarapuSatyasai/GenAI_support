@@ -1016,11 +1016,15 @@ def rag_recovery(state: FinancialGraphState) -> dict:
 
     errors = list(state.get("errors", []) or [])
 
-    selected_pages = [
-        page for page in selected_pages
-        if _get_page_text(page).strip()
-        and not _is_company_statement(_get_page_text(page))
-    ]
+ 
+   selected_pages = sorted(
+       state.get("selected_pages", []) or [],
+       key=lambda page: _safe_int(
+           page.get("page_number", page.get("page")),
+           -1,
+       ),
+   )
+
 
     if not selected_pages:
         empty = [
