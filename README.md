@@ -268,6 +268,7 @@ def read_creditlens_template(state: FinancialGraphState) -> dict:
 ### NODE
 ```python
 
+
 """Template-driven RAG extraction for financial spreading."""
 
 from typing import Any, Dict, List, Optional
@@ -672,11 +673,13 @@ def rerank_financial_chunks(
     if not documents:
         return []
 
-    labels_text = " ".join([
-    str(metric.get("variable") or ""),
-    str(metric.get("additional_rules") or ""),
-    str(metric.get("description") or ""),
-    ]  )
+    labels_text = " ".join(
+        [
+            str(metric.get("variable") or ""),
+            str(metric.get("additional_rules") or ""),
+            str(metric.get("description") or ""),
+        ]
+    )
 
     labels = re.findall(
        r"[a-z][a-z0-9\-/]{2,}",
@@ -923,12 +926,12 @@ def _extract_metric_pass(
 
     for metric in metrics:
         if not _has_additional_rules(metric):
-           logger.info(
-               "Skipping metric without Additional Rules: %s::%s",
-               metric.get("worksheet"),
-               metric.get("variable"),
-           )
-           continue
+            logger.info(
+                "Skipping metric without Additional Rules: %s::%s",
+                metric.get("worksheet"),
+                metric.get("variable"),
+            )
+            continue
         variable = metric.get("variable")
         worksheet = metric.get("worksheet") or ""
         query = _build_retrieval_query(metric)
@@ -966,17 +969,14 @@ def _extract_metric_pass(
                 worksheet,
             )
 
-            # Pass the complete metric metadata, including both levels
-            # of Additional Rules, to the prompt builder.
-
-
+            # Pass metric metadata, including Additional Rules, to the prompt builder.
             metric_prompt = get_user_prompt([metric])
 
             user_prompt = build_rag_recovery_user_prompt(
-            metric_prompt=metric_prompt,
-            years=years,
-            context=context,
-            already_extracted=already_extracted,
+                metric_prompt=metric_prompt,
+                years=years,
+                context=context,
+                already_extracted=already_extracted,
             )
 
             messages = [
@@ -1017,23 +1017,23 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     excel_data = list(state.get("excel_data", []) or [])
 
     if TEST_WORKSHEET:
-       excel_data = [
-           metric
-           for metric in excel_data
-           if metric.get("worksheet") == TEST_WORKSHEET
-       ]
-   
-       if not excel_data:
-           return {
-               "original_answers": [],
-               "answers": [],
-               "answers_by_year": {},
-               "years": [],
-               "errors": [
-                   f"No metrics found for worksheet: {TEST_WORKSHEET}"
-               ],
-               "use_rag": False,
-           }
+        excel_data = [
+            metric
+            for metric in excel_data
+            if metric.get("worksheet") == TEST_WORKSHEET
+        ]
+
+        if not excel_data:
+            return {
+                "original_answers": [],
+                "answers": [],
+                "answers_by_year": {},
+                "years": [],
+                "errors": [
+                    f"No metrics found for worksheet: {TEST_WORKSHEET}"
+                ],
+                "use_rag": False,
+            }
 
     selected_pages = sorted(
         state.get("selected_pages", []) or [],
@@ -1084,37 +1084,36 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     }
 
     metrics_without_rules = [
-       metric
-       for metric in excel_data
-       if not _has_additional_rules(metric)
+        metric
+        for metric in excel_data
+        if not _has_additional_rules(metric)
     ]
-   
+
     to_extract = [
-       metric
-       for metric in excel_data
-       if (
-           _has_additional_rules(metric)
-           and not _has_formula(metric)
-       )
+        metric
+        for metric in excel_data
+        if (
+            _has_additional_rules(metric)
+            and not _has_formula(metric)
+        )
     ]
-   
+
     if metrics_without_rules:
-       skipped_names = [
-           f"{metric.get('worksheet')}::{metric.get('variable')}"
-           for metric in metrics_without_rules
-       ]
+        skipped_names = [
+            f"{metric.get('worksheet')}::{metric.get('variable')}"
+            for metric in metrics_without_rules
+        ]
+        logger.info(
+            "Skipping %d metrics without Additional Rules: %s",
+            len(metrics_without_rules),
+            skipped_names,
+        )
 
     logger.info(
-        "Skipping %d metrics without Additional Rules: %s",
-        len(metrics_without_rules),
-        skipped_names,
+        "RAG eligible metrics: %d of %d",
+        len(to_extract),
+        len(excel_data),
     )
-
-logger.info(
-    "RAG eligible metrics: %d of %d",
-    len(to_extract),
-    len(excel_data),
-)
 
     to_extract.sort(
         key=lambda metric: (
@@ -1272,5 +1271,6 @@ logger.info(
         "use_rag": True,
         "rag_collection_name": "in-memory-chroma",
     }
+
 
 ```
