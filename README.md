@@ -784,6 +784,100 @@ def build_rag_recovery_user_prompt(
         f"Retrieved financial report context:\n{context}"
     )
 ```
+### USER_PROMPT
+```python
+"""Collect all metrics for defining user prompt"""
+
+def get_user_prompt(metrics: list) -> str:
+    lines = []
+    active_worksheet = ""
+    for item in metrics:
+        if item.get("worksheet") != active_worksheet:
+            active_worksheet = item.get("worksheet", "")
+            lines.append(f"\nTable: {active_worksheet}")
+
+        parts = [f"Variable: '{item.get('variable', '')}'"]
+        if item.get("description"):
+            parts.append(f"Description: {item['description']}")
+        if item.get("formula"):
+            parts.append(f"Formula: {item['formula']} (leave for calculation engine)")
+
+        lines.append("- " + " | ".join(parts))
+
+    return "\n".join(lines)
+    
+# def get_user_prompt(metrics: list) -> str:
+#     variables_to_extract = []
+#     active_worksheet = ""
+#     for item in metrics:
+#         if item["worksheet"] != active_worksheet:
+#             active_worksheet = item["worksheet"]
+#             variables_to_extract.append(f"Table: {item['worksheet']}")
+#         var_req = f"\n- Variable: '{item['variable']}' (Description: {item.get('description', '')})"
+#         variables_to_extract.append(var_req)
+
+#     variables_list_str = "\n".join(variables_to_extract)
+#     return variables_list_str
+```
+
+### READ_CREDITLENS_TEMPLATE
+```python
+"""
+Read Credit lens template that is saved in an excel file.
+Each excel worksheet contains a table containing metric and definition as per RaboDet template guide.
+This function reads these tables.
+"""
+
+import pandas as pd
+
+from graph.graph_state import FinancialGraphState
+from template.excel_reader import read_xlsx
+
+def read_creditlens_template(state: FinancialGraphState) -> dict:
+    """
+    Read Credit lens template that is saved in an excel file.
+    Each excel worksheet contains a table containing metric and definition as per RaboDet template guide. 
+    return read_xlsx(state["excel_path"])
+    """
+
+    excel_path = state["excel_path"]
+    creditlens_metrics = []
+
+    try:        
+        creditlens_dfs = read_xlsx(excel_path)
+
+        for worksheet_name, pd_df in creditlens_dfs.items():
+            # pd_df = pd_df.where(pd_df.notnull(pd_df), None)
+
+            for _, row in pd_df.iterrows():
+                row_id = row["No"]
+                variable = row["Variable"]
+                description = row["Description"]
+                formula = row["Formula"]
+                remarks = row["Remarks"]
+                # priority = row["Priority"]
+
+                if variable and variable not in ["table_name", "table_description"]:
+                    creditlens_metrics.append(
+                        {
+                            "worksheet": worksheet_name,
+                            "row_id" : row_id,
+                            "variable": variable,
+                            "description": description if pd.notna(description) else None,
+                            "formula": formula if pd.notna(formula) else None,
+                            # "priority": priority if pd.notna(priority) else "Medium",
+                            "remarks": remarks if pd.notna(remarks) else None
+                        }
+                    )
+            
+        return {"excel_data": creditlens_metrics, "errors": []}
+
+    except Exception as e:
+        return {"excel_data": {}, "errors": [f"Excel read error: {str(e)}"]}
+
+```
+
+
 
 ### NODE
 ```python
