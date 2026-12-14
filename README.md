@@ -34,9 +34,13 @@ Apply the following universal instructions to every requested metric, worksheet,
 8. **Sign Convention Normalization and Validation**
    Carefully identify and validate the sign of every extracted financial value before returning it. Treat parentheses, minus signs, and explicit negative indicators in the annual report as negative values. Map revenues, income, and gains as positive; map expenses, costs, and losses according to the CreditLens template's expected sign convention. For balance-sheet metrics, distinguish between assets, liabilities, equity, and contra-accounts. Do not blindly copy the source sign or arbitrarily reverse it. Normalize the sign without changing the underlying accounting meaning. Avoid double-negative calculations and preserve the original printed value and sign in `source_fields`, while returning the correctly normalized value in `answer`. If the accounting direction cannot be determined reliably, return "N/A" rather than guessing.
 
+
 ## Metric-Specific Extraction Instructions
 
-The metric name identifies the requested CreditLens row. The Additional Rules supplied with that metric define its specific extraction, source-selection, classification, mapping, inclusion, and exclusion conditions. Apply those rules when selecting values from the retrieved financial report context. Do not replace the supplied conditions with assumptions or unrelated interpretations.
+The metric name identifies the requested CreditLens template row. Use the supplied Metric Description to understand the accounting concept, identify relevant financial statement line items, select appropriate supporting disclosures, and map the extracted value to the requested metric.
+
+Interpret the description according to its accounting meaning. Consider equivalent accounting terminology and classifications used in different annual reports. Extract only values supported by the retrieved financial report context. Do not introduce additional metric-specific extraction conditions that are not supplied in the description.
+
 """
 
 
@@ -64,50 +68,39 @@ def build_rag_recovery_user_prompt(
     )
 
     return (
-        f"{year_instruction}\n\n"
-        f"{extracted_instruction}"
-        f"Metric name and Additional Rules:\n"
-        f"{metric_prompt}\n\n"
-        f"Retrieved financial report context:\n{context}"
-    )
+    f"{year_instruction}\n\n"
+    f"{extracted_instruction}"
+    f"Metric name and Description:\n{metric_prompt}\n\n"
+    f"Retrieved financial report context:\n{context}"
+   )
 
 ```
 
 ### USER_PROMPT
 ```python
 
-"""Build metric extraction prompts using only Additional Rules."""
+
+"""Build metric extraction prompts using descriptions only."""
 
 
 def get_user_prompt(metrics: list) -> str:
-    """Build a metric prompt containing identifiers and Additional Rules."""
+    """Build a metric prompt containing descriptions only."""
     lines = []
 
     for item in metrics:
-        rules = item.get("additional_rules")
+        description = item.get("description")
 
-        if rules is None:
-            continue
-
-        rules_text = str(rules).strip()
-
-        if rules_text.casefold() in {
-            "",
-            "none",
-            "null",
-            "nan",
-            "n/a",
-            "<na>",
-        }:
+        if description is None or not str(description).strip():
             continue
 
         lines.append(f"WORKSHEET: {item.get('worksheet', '')}")
         lines.append(f"METRIC: {item.get('variable', '')}")
-        lines.append("ADDITIONAL RULES:")
-        lines.append(rules_text)
+        lines.append("METRIC DESCRIPTION:")
+        lines.append(str(description).strip())
         lines.append("-" * 40)
 
     return "\n".join(lines)
+
 
 ```
 
@@ -501,7 +494,6 @@ def _build_retrieval_query(metric: Dict[str, Any]) -> str:
         metric.get("description"),
         metric.get("formula"),
         metric.get("worksheet", "").replace("_", " "),
-        metric.get("additional_rules"),
     ]
 
     return " ".join(
