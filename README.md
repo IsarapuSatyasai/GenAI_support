@@ -23,6 +23,7 @@ RAG_RECOVERY_SYSTEM_PROMPT = """You are a senior financial spreading analyst map
 """
 
 
+
 INCOME_STATEMENT_RULES = """
 Apply the following metric-specific rules when extracting Income
 Statement metrics. Use consolidated financial statements and their
@@ -86,6 +87,14 @@ GENERAL EXTRACTION PRINCIPLES
     unrelated disclosures. If required supporting information
     is not available in the retrieved context, return N/A rather
     than manufacturing a complete calculation.
+
+16. When multiple source sections contain similar descriptions
+    or amounts, select the source that matches the accounting
+    nature and measurement basis of the requested metric.
+
+17. Do not select a source merely because its description contains
+    words similar to the template metric. Verify the accounting
+    classification, reporting period, and source statement.
 
 METRIC-SPECIFIC RULES
 
@@ -412,47 +421,82 @@ If no distinct qualifying amount is disclosed, return N/A.
 Extract accrual-based finance income and finance expense
 recognized in the consolidated Income Statement.
 
-Use the Income Statement and relevant supporting financial
-disclosures as the primary sources.
+SOURCE PRIORITY
 
-Identify finance income and finance expense separately.
-Where the template requires a net amount, calculate:
+Use the consolidated Income Statement as the primary source
+for finance income and finance expense.
+
+Use supporting financial notes to clarify or reconcile the
+components when necessary.
+
+Do not use the consolidated cash-flow statement's finance
+income received or finance expense paid as substitutes for
+the accrual-based Income Statement amounts.
+
+Do not select a cash-flow amount merely because the template
+metric contains the word "cash".
+
+COMPONENT IDENTIFICATION
+
+Identify finance income and finance expense as separate
+Income Statement components.
+
+When both components are available in the retrieved context,
+use both components in the calculation.
+
+Calculate:
 
 Net finance amount = Finance income + Finance expense
 
 Preserve the reported signs of both components.
 
-Do not substitute cash-flow statement amounts such as
-finance income received or finance expense paid for the
-accrual-based Income Statement amounts.
+Do not use only finance income when a separately reported
+finance expense is also applicable to the requested metric.
 
-Do not select a cash-flow receipt or payment merely because
-the template metric contains the word "cash".
+Do not use the reported net finance income subtotal without
+checking its composition.
+
+In particular, exclude other financial results, foreign
+exchange movements, and separately classified fair-value
+remeasurement gains or losses from this calculation.
+
+The reported net finance income subtotal may include
+additional financial-result categories that are mapped
+to separate template metrics. Therefore, derive the requested
+amount from the finance income and finance expense components
+rather than copying the broader subtotal.
+
+DISTINCTION FROM OTHER METRICS
 
 Distinguish finance income and finance expense from:
 - Interest income and expense separately classified as
   operating revenue or costs.
+- Cash interest received and paid.
 - Foreign exchange gains or losses.
 - Fair-value remeasurement gains or losses.
 - Other separately classified financial results.
 
-Do not use a broader net finance income subtotal if it
-includes additional financial-result categories that are
-mapped to separate template metrics.
-
 Do not deduct separately mapped cash interest receipts
 or payments again from the accrual-based finance calculation.
 
-If the finance income and finance expense components are
-available in different retrieved source sections, consider
-both before determining the result.
+SOURCE VERIFICATION
 
-Retain the original finance income, finance expense,
-their source descriptions, and the net calculation
-in source_fields.
+Before finalizing the metric, verify that:
+- The selected source is the consolidated Income Statement
+  or a supporting accrual-based finance disclosure.
+- Finance income has been identified.
+- Finance expense has been identified.
+- Both components relate to the same reporting period.
+- Other financial results have not been included in the
+  calculation.
+- The original component amounts and their source descriptions
+  are retained in source_fields.
 
-If the required accrual-based components cannot be
-identified reliably, return N/A.
+If the Income Statement components are present in the retrieved
+context, prioritize them over similarly named cash-flow items.
+
+If a required component cannot be identified reliably,
+return N/A rather than substituting a cash-flow amount.
 
 21. Income from Other Financial Assets - non-cash
 
@@ -616,8 +660,14 @@ presented, return N/A.
 
 33. Number of Employees
 
-Extract the total employee headcount at the end of the
-reporting period from the relevant workforce disclosure.
+Extract total employee headcount at the end of the reporting
+period from the relevant workforce or employee metrics
+disclosure.
+
+SOURCE SELECTION
+
+Review the complete relevant employee metrics table before
+selecting the employee count.
 
 When multiple employee measures are presented, distinguish
 between:
@@ -627,27 +677,46 @@ between:
 - Closing full-time equivalent employees.
 - Total employee headcount at the reporting date.
 
-Use total closing employee headcount for this metric
-whenever it is explicitly disclosed.
+Select total closing employee headcount whenever it is
+explicitly disclosed.
 
-Do not select the first employee count encountered in
-a table or assume that the average headcount represents
+Do not select the first employee count encountered in a
+table or assume that the average headcount represents
 the reporting-date workforce.
 
-Review the complete employee metrics table and compare
-the descriptions associated with each reported value
-before selecting the amount.
+SELECTION PRIORITY
 
-Do not substitute average headcount, average FTE,
-closing FTE, contingent-worker counts, or other workforce
-statistics when closing employee headcount is available.
+When multiple employee measures are available, apply
+the following priority:
+
+1. Total employee headcount at the reporting date.
+2. Closing employee headcount explicitly identified as
+   the reporting-period-end workforce.
+
+Do not substitute:
+- Average employee headcount.
+- Average FTE.
+- Closing FTE.
+- Contingent-worker counts.
+- Employee counts for a different reporting period.
+- Workforce statistics for a specific department or group.
+
+Do not treat closing FTE as equivalent to closing headcount.
+
+SOURCE VERIFICATION
+
+Before finalizing the metric, compare the descriptions
+associated with all employee counts in the relevant table.
+
+Verify that the selected value represents total employee
+headcount at the reporting date, rather than an average
+or full-time equivalent measure.
 
 Retain the exact source description identifying the
 selected headcount measure in source_fields.
 
-If closing employee headcount is not disclosed, do not
-silently substitute another measure. Return N/A unless
-the template explicitly permits an alternative measure.
+If closing employee headcount is not disclosed, return N/A
+unless the template explicitly permits an alternative measure.
 
 CALCULATED SUBTOTALS
 
