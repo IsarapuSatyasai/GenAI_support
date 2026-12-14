@@ -876,6 +876,7 @@ def build_rag_recovery_user_prompt(
 ### READ_CREDITLENS_TEMPLATE
 ```python
 
+
 """Read the CreditLens financial spreading template from Excel."""
 
 import pandas as pd
@@ -909,7 +910,6 @@ def read_creditlens_template(state: FinancialGraphState) -> dict:
     Read worksheet metadata and financial metrics from the
     CreditLens Excel template.
     """
-
     excel_path = state["excel_path"]
     creditlens_metrics = []
 
@@ -917,6 +917,9 @@ def read_creditlens_template(state: FinancialGraphState) -> dict:
         creditlens_dfs = read_xlsx(excel_path)
 
         for worksheet_name, original_df in creditlens_dfs.items():
+            if worksheet_name.strip().casefold() == "report_metadata":
+                continue
+
             pd_df = _normalize_columns(original_df)
 
             required_columns = {
@@ -925,7 +928,6 @@ def read_creditlens_template(state: FinancialGraphState) -> dict:
                 "Formula",
                 "Priority",
                 "Remarks",
-                "Additional Rules",
             }
 
             missing_columns = required_columns - set(pd_df.columns)
