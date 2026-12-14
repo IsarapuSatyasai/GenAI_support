@@ -14,7 +14,7 @@ Apply the following universal instructions to every requested metric, worksheet,
    Extract information primarily from consolidated financial statements and their accompanying notes. Do not use standalone, parent-only, or individual-entity figures when consolidated figures are available. Apply this principle across all worksheets and financial statement categories.
 
 2. **Reporting Period, Units, and Financial Accuracy**
-   Match every extracted value to the exact requested fiscal year and reporting period. Preserve the original reporting units, currency, and scale printed in the annual report. Do not mix reporting periods, incorrectly use comparative-year figures, or convert units unless explicitly required.
+   Match every extracted value to the exact requested fiscal year and reporting period. Preserve the original reporting units, currency, and scale printed in the annual report. Do not mix reporting periods, use comparative-year figures incorrectly, or convert units unless explicitly required.
 
 3. **Accounting Classification and Sign Convention**
    Identify each amount according to its actual accounting nature and financial-statement classification, rather than relying only on wording or similar descriptions. Preserve the applicable CreditLens sign convention: income and gains are positive; expenses and losses are negative; tax benefits are positive. For balance-sheet metrics, follow the template's expected sign and the underlying accounting presentation.
@@ -31,12 +31,13 @@ Apply the following universal instructions to every requested metric, worksheet,
 7. **Source Traceability and Missing Information**
    Maintain clear evidence for every extraction. Populate `source_fields` with the exact report line descriptions and printed values supporting the result. Populate `source_text` with the relevant supporting wording from the retrieved report context. If the requested value is unavailable, not separately identifiable, or unsupported by the source, return "N/A" with `page_number = -1` and `source_fields = []`. Never fabricate a value to complete a metric.
 
-
 8. **Sign Convention Normalization and Validation**
-   Carefully identify and validate the sign of every extracted financial value before returning it. Treat parentheses, minus signs, and explicit negative indicators in the annual report as negative values. Map revenues, income, gains, and positive balances as positive; map expenses, costs, losses, and negative balances according to the CreditLens template's expected sign convention. For balance-sheet metrics, distinguish between assets, liabilities, equity, and contra-accounts, and apply the corresponding template sign requirements. Do not blindly copy the source sign or arbitrarily reverse it. When the source presentation differs from the template convention, normalize the sign without changing the underlying accounting meaning. Avoid double-negative calculations and preserve the original printed value and sign in `source_fields`, while returning the correctly normalized value in `answer`. If the accounting direction cannot be determined reliably, return "N/A" rather than guessing.
+   Carefully identify and validate the sign of every extracted financial value before returning it. Treat parentheses, minus signs, and explicit negative indicators in the annual report as negative values. Map revenues, income, and gains as positive; map expenses, costs, and losses according to the CreditLens template's expected sign convention. For balance-sheet metrics, distinguish between assets, liabilities, equity, and contra-accounts. Do not blindly copy the source sign or arbitrarily reverse it. Normalize the sign without changing the underlying accounting meaning. Avoid double-negative calculations and preserve the original printed value and sign in `source_fields`, while returning the correctly normalized value in `answer`. If the accounting direction cannot be determined reliably, return "N/A" rather than guessing.
 
+## Metric-Specific Extraction Instructions
+
+The metric name identifies the requested CreditLens row. The Additional Rules supplied with that metric define its specific extraction, source-selection, classification, mapping, inclusion, and exclusion conditions. Apply those rules when selecting values from the retrieved financial report context. Do not replace the supplied conditions with assumptions or unrelated interpretations.
 """
-
 
 
 def build_rag_recovery_user_prompt(
@@ -45,10 +46,12 @@ def build_rag_recovery_user_prompt(
     context: str,
     already_extracted: str = "",
 ) -> str:
-    """Build the extraction request without adding separate rule blocks."""
+    """Build the extraction request using the supplied metric rules."""
     valid_years = [year for year in years if year is not None]
+
     year_instruction = (
-        f"Target fiscal years: {valid_years}. Return one answer per requested year."
+        f"Target fiscal years: {valid_years}. "
+        "Return one answer per requested year."
         if valid_years
         else "Extract the most recent fiscal period available."
     )
@@ -63,7 +66,8 @@ def build_rag_recovery_user_prompt(
     return (
         f"{year_instruction}\n\n"
         f"{extracted_instruction}"
-        f"Metric to extract:\n{metric_prompt}\n\n"
+        f"Metric name and Additional Rules:\n"
+        f"{metric_prompt}\n\n"
         f"Retrieved financial report context:\n{context}"
     )
 
@@ -72,68 +76,35 @@ def build_rag_recovery_user_prompt(
 ### USER_PROMPT
 ```python
 
-"""Build metric extraction prompts from CreditLens template rows."""
-
-
-def _has_rule_text(value) -> bool:
-    """Check whether a metric has non-empty Additional Rules."""
-    if value is None:
-        return False
-
-    text = str(value).strip()
-
-    return text.casefold() not in {
-        "",
-        "none",
-        "null",
-        "nan",
-        "n/a",
-        "<na>",
-    }
+"""Build metric extraction prompts using only Additional Rules."""
 
 
 def get_user_prompt(metrics: list) -> str:
-    """Build a metric prompt with Additional Rules before Description."""
+    """Build a metric prompt containing identifiers and Additional Rules."""
     lines = []
 
     for item in metrics:
-        additional_rules = item.get("additional_rules")
+        rules = item.get("additional_rules")
 
-        if not _has_rule_text(additional_rules):
+        if rules is None:
+            continue
+
+        rules_text = str(rules).strip()
+
+        if rules_text.casefold() in {
+            "",
+            "none",
+            "null",
+            "nan",
+            "n/a",
+            "<na>",
+        }:
             continue
 
         lines.append(f"WORKSHEET: {item.get('worksheet', '')}")
-        lines.append("METRIC EXTRACTION REQUEST")
-
-        row_id = item.get("row_id")
-        if row_id is not None:
-            lines.append(f"Row ID: {row_id}")
-
-        lines.append(f"Variable: {item.get('variable', '')}")
-
-        lines.append(
-            "ADDITIONAL RULES (METRIC-SPECIFIC EXTRACTION CONDITIONS):"
-        )
-        lines.append(str(additional_rules).strip())
-
-        description = item.get("description")
-        if description is not None and str(description).strip():
-            lines.append(
-                f"\nMetric Description (supporting context): {description}"
-            )
-
-        supplementary_fields = [
-            ("Formula", "formula"),
-            ("Priority", "priority"),
-            ("Remarks", "remarks"),
-        ]
-
-        for label, key in supplementary_fields:
-            value = item.get(key)
-
-            if value is not None and str(value).strip():
-                lines.append(f"{label}: {value}")
-
+        lines.append(f"METRIC: {item.get('variable', '')}")
+        lines.append("ADDITIONAL RULES:")
+        lines.append(rules_text)
         lines.append("-" * 40)
 
     return "\n".join(lines)
@@ -145,33 +116,20 @@ def get_user_prompt(metrics: list) -> str:
 ```python
 
 
-
 """Read the CreditLens financial spreading template from Excel."""
-
-import logging
-from typing import Any, Optional
 
 import pandas as pd
 
 from graph.graph_state import FinancialGraphState
 from template.excel_reader import read_xlsx
 
-logger = logging.getLogger(__name__)
 
-
-def _get_column_value(row: pd.Series, column: str) -> Optional[Any]:
-    """Return a cell value, converting missing or blank values to None."""
-    if column not in row.index:
-        return None
-
+def _get_column_value(row: pd.Series, column: str):
+    """Return a cell value, converting missing values to None."""
     value = row.get(column)
 
-    if value is None or pd.isna(value):
+    if pd.isna(value):
         return None
-
-    if isinstance(value, str):
-        value = value.strip()
-        return value or None
 
     return value
 
@@ -187,16 +145,15 @@ def _normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def read_creditlens_template(state: FinancialGraphState) -> dict:
-    """Read worksheet metadata and financial metrics from Excel."""
+    """
+    Read worksheet metadata and financial metrics from the
+    CreditLens Excel template.
+    """
     excel_path = state["excel_path"]
     creditlens_metrics = []
-    processed_worksheets = []
 
     try:
         creditlens_dfs = read_xlsx(excel_path)
-
-        if not creditlens_dfs:
-            raise ValueError("The Excel template contains no worksheets.")
 
         for worksheet_name, original_df in creditlens_dfs.items():
             if worksheet_name.strip().casefold() == "report_metadata":
@@ -216,11 +173,9 @@ def read_creditlens_template(state: FinancialGraphState) -> dict:
 
             if missing_columns:
                 raise ValueError(
-                    f"Missing required columns in worksheet "
-                    f"'{worksheet_name}': {sorted(missing_columns)}"
+                    f"Missing columns in worksheet '{worksheet_name}': "
+                    f"{sorted(missing_columns)}"
                 )
-
-            has_additional_rules = "Additional Rules" in pd_df.columns
 
             worksheet_description = None
             worksheet_additional_rules = None
@@ -228,10 +183,7 @@ def read_creditlens_template(state: FinancialGraphState) -> dict:
             for _, row in pd_df.iterrows():
                 variable = _get_column_value(row, "Variable")
 
-                if (
-                    isinstance(variable, str)
-                    and variable.casefold() == "table_description"
-                ):
+                if variable == "table_description":
                     worksheet_description = _get_column_value(
                         row, "Description"
                     )
@@ -240,88 +192,51 @@ def read_creditlens_template(state: FinancialGraphState) -> dict:
                     )
                     break
 
-            worksheet_metric_count = 0
-
             for _, row in pd_df.iterrows():
                 variable = _get_column_value(row, "Variable")
 
-                if not variable:
-                    continue
-
-                if isinstance(variable, str) and variable.casefold() in {
+                if not variable or variable in {
                     "table_name",
                     "table_description",
                 }:
                     continue
 
-                additional_rules = (
-                    _get_column_value(row, "Additional Rules")
-                    if has_additional_rules
-                    else None
+                creditlens_metrics.append(
+                    {
+                        "worksheet": worksheet_name,
+                        "worksheet_description": worksheet_description,
+                        "worksheet_additional_rules": (
+                            worksheet_additional_rules
+                        ),
+                        "row_id": _get_column_value(row, "No"),
+                        "variable": variable,
+                        "description": _get_column_value(
+                            row, "Description"
+                        ),
+                        "formula": _get_column_value(row, "Formula"),
+                        "priority": _get_column_value(row, "Priority"),
+                        "remarks": _get_column_value(row, "Remarks"),
+                        "additional_rules": _get_column_value(
+                            row, "Additional Rules"
+                        ),
+                    }
                 )
-
-                metric = {
-                    "worksheet": worksheet_name,
-                    "worksheet_description": worksheet_description,
-                    "worksheet_additional_rules": (
-                        worksheet_additional_rules
-                    ),
-                    "row_id": _get_column_value(row, "No"),
-                    "variable": variable,
-                    "description": _get_column_value(
-                        row, "Description"
-                    ),
-                    "formula": _get_column_value(row, "Formula"),
-                    "priority": _get_column_value(row, "Priority"),
-                    "remarks": _get_column_value(row, "Remarks"),
-                    "additional_rules": additional_rules,
-                }
-
-                creditlens_metrics.append(metric)
-                worksheet_metric_count += 1
-
-            processed_worksheets.append(worksheet_name)
-
-            logger.info(
-                "Loaded worksheet '%s': %d metrics | "
-                "Additional Rules column: %s",
-                worksheet_name,
-                worksheet_metric_count,
-                "present" if has_additional_rules else "not present",
-            )
-
-        if not creditlens_metrics:
-            raise ValueError(
-                "No financial metrics were found in the Excel template."
-            )
-
-        logger.info(
-            "CreditLens template loaded successfully: "
-            "%d metrics across %d worksheets.",
-            len(creditlens_metrics),
-            len(processed_worksheets),
-        )
 
         return {
             "excel_data": creditlens_metrics,
             "errors": [],
         }
 
-    except Exception as exc:
-        logger.exception(
-            "Failed to read CreditLens template: %s",
-            excel_path,
-        )
-
+    except Exception as e:
         return {
             "excel_data": [],
-            "errors": [f"Excel read error: {str(exc)}"],
+            "errors": [f"Excel read error: {str(e)}"],
         }
+
 ```
 
 ### NODE
 ```python
-
 
 """Template-driven RAG extraction for financial spreading."""
 
@@ -512,32 +427,6 @@ def _has_formula(metric: Dict[str, Any]) -> bool:
     }
 
 
-def _has_additional_rules(metric: Dict[str, Any]) -> bool:
-    """Check whether a metric has valid Additional Rules."""
-    rules = metric.get("additional_rules")
-
-    if rules is None:
-        return False
-
-    try:
-        if math.isnan(rules):
-            return False
-    except (TypeError, ValueError):
-        pass
-
-    normalized = str(rules).strip().casefold()
-
-    return normalized not in {
-        "",
-        "none",
-        "null",
-        "nan",
-        "n/a",
-        "<na>",
-    }
-
-
-
 def _build_inmemory_index(
     selected_pages: List[Dict[str, Any]],
     embedding_model: AzureOpenAIEmbeddings,
@@ -609,10 +498,10 @@ def _build_retrieval_query(metric: Dict[str, Any]) -> str:
     """Build a retrieval query from template metadata."""
     parts = [
         metric.get("variable"),
-        metric.get("additional_rules"),
         metric.get("description"),
         metric.get("formula"),
         metric.get("worksheet", "").replace("_", " "),
+        metric.get("additional_rules"),
     ]
 
     return " ".join(
@@ -727,18 +616,15 @@ def rerank_financial_chunks(
     if not documents:
         return []
 
-    labels_text = " ".join(
-        [
-            str(metric.get("variable") or ""),
-            str(metric.get("additional_rules") or ""),
-            str(metric.get("description") or ""),
-        ]
-    )
-
-    labels = re.findall(
-       r"[a-z][a-z0-9\-/]{2,}",
-       _normalize_text(labels_text),
-    )
+    labels = [
+        term for term in re.findall(
+            r"[a-z][a-z0-9\-/]{2,}",
+            _normalize_text(
+                f"{metric.get('variable', '')} "
+                f"{metric.get('description', '')}"
+            ),
+        )
+    ]
 
     semantic_scores = _minmax(
         _cross_encoder_scores(documents, query, model_name)
@@ -979,13 +865,6 @@ def _extract_metric_pass(
     rerank_model = settings.rag_rerank_model
 
     for metric in metrics:
-        if not _has_additional_rules(metric):
-            logger.info(
-                "Skipping metric without Additional Rules: %s::%s",
-                metric.get("worksheet"),
-                metric.get("variable"),
-            )
-            continue
         variable = metric.get("variable")
         worksheet = metric.get("worksheet") or ""
         query = _build_retrieval_query(metric)
@@ -1023,14 +902,17 @@ def _extract_metric_pass(
                 worksheet,
             )
 
-            # Pass metric metadata, including Additional Rules, to the prompt builder.
+            # Pass the complete metric metadata, including both levels
+            # of Additional Rules, to the prompt builder.
+
+
             metric_prompt = get_user_prompt([metric])
 
             user_prompt = build_rag_recovery_user_prompt(
-                metric_prompt=metric_prompt,
-                years=years,
-                context=context,
-                already_extracted=already_extracted,
+            metric_prompt=metric_prompt,
+            years=years,
+            context=context,
+            already_extracted=already_extracted,
             )
 
             messages = [
@@ -1071,23 +953,23 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     excel_data = list(state.get("excel_data", []) or [])
 
     if TEST_WORKSHEET:
-        excel_data = [
-            metric
-            for metric in excel_data
-            if metric.get("worksheet") == TEST_WORKSHEET
-        ]
-
-        if not excel_data:
-            return {
-                "original_answers": [],
-                "answers": [],
-                "answers_by_year": {},
-                "years": [],
-                "errors": [
-                    f"No metrics found for worksheet: {TEST_WORKSHEET}"
-                ],
-                "use_rag": False,
-            }
+       excel_data = [
+           metric
+           for metric in excel_data
+           if metric.get("worksheet") == TEST_WORKSHEET
+       ]
+   
+       if not excel_data:
+           return {
+               "original_answers": [],
+               "answers": [],
+               "answers_by_year": {},
+               "years": [],
+               "errors": [
+                   f"No metrics found for worksheet: {TEST_WORKSHEET}"
+               ],
+               "use_rag": False,
+           }
 
     selected_pages = sorted(
         state.get("selected_pages", []) or [],
@@ -1137,37 +1019,12 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         for year in years
     }
 
-    metrics_without_rules = [
-        metric
-        for metric in excel_data
-        if not _has_additional_rules(metric)
-    ]
-
+    # Metrics containing formulas are left to the calculation engine.
     to_extract = [
         metric
         for metric in excel_data
-        if (
-            _has_additional_rules(metric)
-            and not _has_formula(metric)
-        )
+        if not _has_formula(metric)
     ]
-
-    if metrics_without_rules:
-        skipped_names = [
-            f"{metric.get('worksheet')}::{metric.get('variable')}"
-            for metric in metrics_without_rules
-        ]
-        logger.info(
-            "Skipping %d metrics without Additional Rules: %s",
-            len(metrics_without_rules),
-            skipped_names,
-        )
-
-    logger.info(
-        "RAG eligible metrics: %d of %d",
-        len(to_extract),
-        len(excel_data),
-    )
 
     to_extract.sort(
         key=lambda metric: (
@@ -1325,6 +1182,5 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         "use_rag": True,
         "rag_collection_name": "in-memory-chroma",
     }
-
 
 ```
