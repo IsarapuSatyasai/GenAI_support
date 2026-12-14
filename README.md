@@ -193,10 +193,10 @@ def read_creditlens_template(state: FinancialGraphState) -> dict:
             required_columns = {
                 "Variable",
                 "Description",
-                "Additional Rules",
                 "Formula",
                 "Priority",
                 "Remarks",
+                "Additional Rules",
             }
 
             missing_columns = required_columns - set(pd_df.columns)
