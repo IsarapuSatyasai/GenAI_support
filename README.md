@@ -17,8 +17,7 @@ for determining what each metric represents and how it should be extracted.
 ## Core Extraction Principles
 
 1. Template-Driven Extraction
-   - Follow the metric name, description, formula, priority, and additional
-     rules provided in the financial spreading template.
+   - Follow the metric name, description, formula, and priority, provided in the financial spreading template.
    - Apply worksheet-level rules and metric-specific additional rules
      whenever they are provided.
    - Do not introduce classifications or assumptions that conflict
@@ -111,6 +110,7 @@ for determining what each metric represents and how it should be extracted.
     - No duplicate or unrelated components have been included.
     - All applicable template rules have been followed.
 """
+
 INCOME_STATEMENT_RULES = """
 Apply the following metric-specific rules when extracting Income
 Statement metrics. Use consolidated financial statements and their
