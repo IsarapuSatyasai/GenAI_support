@@ -263,6 +263,81 @@ def build_rag_recovery_user_prompt(
 
 ```
 
+### USER_PROMPT
+```python
+"""Collect template metrics and rules for defining the user prompt."""
+
+
+def get_user_prompt(metrics: list) -> str:
+    """
+    Build a template-driven extraction prompt containing worksheet-level
+    and metric-level information.
+    """
+
+    lines = []
+    active_worksheet = None
+
+    for item in metrics:
+        worksheet = item.get("worksheet", "")
+
+        if worksheet != active_worksheet:
+            active_worksheet = worksheet
+
+            lines.append(f"\n{'=' * 60}")
+            lines.append(f"WORKSHEET: {worksheet}")
+            lines.append(f"{'=' * 60}")
+
+            worksheet_description = item.get("worksheet_description")
+            worksheet_rules = item.get(
+                "worksheet_additional_rules"
+            )
+
+            if worksheet_description:
+                lines.append(
+                    f"Worksheet Description: {worksheet_description}"
+                )
+
+            if worksheet_rules:
+                lines.append(
+                    "Worksheet Additional Rules:\n"
+                    f"{worksheet_rules}"
+                )
+
+        lines.append("\nMETRIC")
+
+        row_id = item.get("row_id")
+        if row_id is not None:
+            lines.append(f"Row ID: {row_id}")
+
+        lines.append(f"Variable: {item.get('variable', '')}")
+
+        fields = [
+            ("Description", "description"),
+            ("Formula", "formula"),
+            ("Priority", "priority"),
+            ("Remarks", "remarks"),
+            ("Additional Rules", "additional_rules"),
+        ]
+
+        for label, key in fields:
+            value = item.get(key)
+
+            if value is not None and str(value).strip():
+                lines.append(f"{label}: {value}")
+
+        if item.get("formula"):
+            lines.append(
+                "Formula Instruction: Leave this metric for the "
+                "calculation engine when it is designated as a "
+                "calculated metric."
+            )
+
+        lines.append("-" * 40)
+
+    return "\n".join(lines)
+```
+
+
 ### READ_CREDITLENS_TEMPLATE
 ```python
 
