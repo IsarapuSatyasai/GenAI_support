@@ -24,269 +24,591 @@ RAG_RECOVERY_SYSTEM_PROMPT = """You are a senior financial spreading analyst map
 
 
 
+
 INCOME_STATEMENT_RULES = """
-Apply the following metric-specific extraction rules when processing
-the Income Statement worksheet. Use the consolidated financial
-statements and relevant supporting notes. Identify equivalent
-accounting labels based on their economic meaning, not exact wording.
+Apply the following metric-specific rules when extracting Income
+Statement metrics. Use consolidated financial statements and their
+supporting notes. Identify equivalent accounting labels by their
+economic meaning rather than relying on exact wording.
 
 GENERAL EXTRACTION PRINCIPLES
 
-1. Extract the requested reporting periods separately. Preserve the
-   reported units, signs, and accounting periods.
-2. Prefer consolidated financial information over standalone or
-   segment-level information.
-3. Use the face of the consolidated Income Statement for directly
-   presented line items. Use supporting notes when a metric requires
-   a more detailed breakdown or classification.
-4. Do not allocate the same underlying amount to multiple metrics.
-   Where a reported total contains components extracted separately,
-   deduct those components when determining the residual metric.
-5. Do not infer amounts from narrative descriptions, percentages,
-   unrelated tables, or incomplete disclosures.
-6. If the required amount cannot be identified reliably, return N/A.
-7. Preserve the source description and all component amounts used
-   in source_fields. For derived mappings, show the calculation
-   components clearly.
-8. Apply the template's sign convention consistently: expenses and
-   losses are negative; income and gains are positive.
+1. Extract each requested reporting period separately. Preserve
+   the reported units, reporting period, and appropriate sign.
+
+2. Prefer consolidated financial information over standalone,
+   segment-level, or company-only financial information.
+
+3. Use the consolidated Income Statement for directly presented
+   financial results. Use supporting notes for detailed breakdowns,
+   classifications, and separately identifiable components.
+
+4. Do not use cash-flow amounts as substitutes for accrual-based
+   Income Statement expenses or income unless the metric explicitly
+   requests cash received or cash paid.
+
+5. Do not allocate the same underlying amount to multiple metrics.
+   Check whether a component is already included in another
+   extracted metric or reported total.
+
+6. When a metric requires a residual or combined amount, identify
+   the relevant source components and show the calculation in
+   source_fields. Do not calculate using components whose inclusion
+   in the reported total cannot be established.
+
+7. Do not infer values from percentages, narrative examples,
+   unrelated disclosures, or unsupported assumptions.
+
+8. Return N/A when the required amount is not separately
+   identifiable or when the source does not support the requested
+   classification.
+
+9. Preserve the source description, source heading, and individual
+   component amounts used for the extraction.
+
+10. Apply the template sign convention consistently:
+    income and gains are positive; expenses and losses are negative.
+    Preserve the appropriate sign for tax benefits and other credits.
 
 METRIC-SPECIFIC RULES
 
 1. Net Sales 1, 2, 3
-   Identify separately presented primary operating revenue streams
-   from the consolidated Income Statement. Map the principal
-   non-interest operating revenue line to Net Sales 1. Map additional
-   revenue streams to Net Sales 2 and Net Sales 3 only when they are
-   separately identifiable, distinct revenue categories on the
-   statement. Do not split a combined revenue line using assumptions.
-   Do not use net revenue or a subtotal that already deducts costs
-   when the template requires gross revenue.
+
+Identify separately presented primary operating revenue streams
+from the consolidated Income Statement.
+
+Map the principal operating revenue category to Net Sales 1.
+Map additional revenue streams to Net Sales 2 and Net Sales 3
+only when they are separately identifiable and represent distinct
+revenue categories.
+
+Do not split a combined revenue line using assumptions.
+Do not substitute net revenue or a subtotal that already deducts
+costs when the template requires gross revenue.
 
 2. Cost of Goods Sold 1, 2, 3
-   Identify distinct direct costs associated with generating
-   operating revenue from the consolidated Income Statement.
-   Map the primary cost of goods or services sold to Cost of Goods
-   Sold 1. Map separately presented direct third-party processing,
-   acquiring, transaction, or financial-institution service costs
-   to Cost of Goods Sold 2 when they represent direct costs of
-   revenue. Use Cost of Goods Sold 3 only for another separately
-   identifiable direct cost category. Do not classify finance
-   expenses, general operating expenses, or unrelated costs as COGS.
-   Record expenses as negative amounts.
+
+Identify distinct direct costs associated with generating
+operating revenue from the consolidated Income Statement and
+supporting disclosures.
+
+Map the primary direct cost of goods or services sold to
+Cost of Goods Sold 1.
+
+Map separately identifiable direct transaction, processing,
+acquiring, or financial-institution service costs to
+Cost of Goods Sold 2 when their economic nature represents
+direct costs of revenue.
+
+Use Cost of Goods Sold 3 only when another distinct direct
+cost category is separately disclosed.
+
+Do not classify finance expenses, general operating expenses,
+or unrelated employee expenses as cost of goods sold.
+Record expenses as negative.
 
 3. 3rd Party Svc's (Sub-Contr Work)
-   Extract contractor, subcontractor, freelancer, and other
-   externally provided operational service costs from the
-   operating-expense breakdown. Use the detailed supporting note
-   when the relevant costs are included within a broader operating
-   expense total. Do not include costs already classified as direct
-   costs of revenue or other separately mapped expense categories.
-   Record the expense as negative.
+
+Extract contractor, subcontractor, freelancer, and externally
+provided operational service expenses from the operating-expense
+breakdown.
+
+Use supporting notes when these costs are included within a
+broader operating expense total.
+
+Do not include costs already classified as direct costs of
+revenue or another separately mapped expense category.
+Record expenses as negative.
 
 4. Other Income
-   Extract separately presented other operating income from the
-   consolidated Income Statement. Use the reported amount and sign.
-   Do not substitute finance income, foreign exchange gains,
-   fair-value gains, or unrelated comprehensive income items.
+
+Extract separately presented other operating income from the
+consolidated Income Statement.
+
+Preserve the reported sign. Do not substitute finance income,
+foreign exchange gains, fair-value gains, or comprehensive
+income items for operating other income.
 
 5. Salaries
-   Extract employee salaries, wages, and equivalent base
-   remuneration from the employee-benefit disclosure. Where the
-   reported employee-cost total combines salaries with share-based
-   compensation or other employee benefits, use the detailed
-   breakdown to isolate salaries and wages. Do not include pension
-   costs, social security, or share-based compensation when those
-   categories are separately mapped. Record the expense as negative.
+
+Extract salaries, wages, and equivalent base remuneration from
+the employee-benefit disclosures.
+
+When the reported wages and salaries total includes separately
+identifiable share-based compensation, use the detailed
+breakdown to isolate base salaries and wages.
+
+Exclude pension costs, social security, and share-based
+compensation when those components are separately mapped.
+Record the expense as negative.
 
 6. Pension Costs & Employee Benefit - cash
-   Extract employer pension contributions and defined-contribution
-   pension expenses, or equivalent cash-based post-employment
-   benefit expenses, from the employee-benefit disclosures.
-   Do not include salaries, social security, or share-based
-   compensation. Do not classify defined-benefit remeasurement
-   items or unrelated actuarial movements as recurring pension
-   expense. Record the expense as negative.
+
+Extract employer pension contributions and defined-contribution
+pension expenses, or equivalent cash-based pension expenses,
+from the employee-benefit disclosures.
+
+Use the separately identifiable pension component rather than
+a combined social security and pension total.
+
+Exclude salaries, social security, and share-based compensation.
+Record the expense as negative.
 
 7. Pension Costs & Employee Benefit - non-cash
-   Extract separately identifiable non-cash pension or employee
-   benefit expenses only when the supporting disclosure explicitly
-   identifies such an expense and it is not already included in
-   another mapped employee-cost category. Do not move equity-settled
-   share-based compensation into this metric. If no distinct
-   qualifying amount is disclosed, return N/A.
+
+Extract separately identifiable non-cash pension or employee
+benefit expenses only when the supporting disclosure explicitly
+identifies the expense and its non-cash nature.
+
+Do not classify equity-settled share-based compensation as
+pension expense.
+
+Do not reclassify actuarial movements or amounts recognized
+directly in other comprehensive income as Income Statement
+pension expenses.
+
+If no distinct qualifying expense is disclosed, return N/A.
 
 8. Share Options & Associated Costs - non-cash
-   Extract equity-settled share-based payment expenses and
-   associated non-cash remuneration costs from the share-based
-   payment disclosures or equivalent supporting notes. Use the
-   expense recognized for the reporting period, not the movement
-   in an equity reserve or the cash-flow add-back as a separate
-   additional amount. Do not include cash-settled share-based
-   compensation. Record the expense as negative.
+
+Extract equity-settled share-based payment expenses and
+associated non-cash remuneration costs from the share-based
+payment disclosures.
+
+Use the expense recognized for the reporting period, not the
+movement in an equity reserve or the cash-flow add-back as an
+additional expense.
+
+Exclude cash-settled share-based compensation because it
+belongs in Other Labour Costs when separately identifiable.
+
+Record the expense as negative.
 
 9. Other Labour Costs
-   Extract employee-related expenses not already captured under
-   Salaries, Pension Costs, or Share Options. Relevant components
-   may include employer social security contributions, payroll
-   taxes classified as employee costs, and cash-settled
-   share-based compensation. Use the detailed employee-benefit
-   and share-based payment disclosures to identify the components.
-   Do not include pension costs or equity-settled compensation
-   already mapped elsewhere. Record each component as negative
-   and retain the component breakdown in source_fields.
+
+Extract employee-related expenses not already captured under
+Salaries, Pension Costs, or Share Options.
+
+Relevant components may include employer social security
+contributions, payroll-related employee costs, and cash-settled
+share-based compensation.
+
+Use the detailed employee-benefit and share-based payment
+disclosures to identify each component separately.
+
+When social security and pension are reported together, do not
+use the combined amount as Other Labour Costs.
+
+Calculate the residual using only the eligible components:
+- Social security and equivalent employer payroll costs.
+- Cash-settled share-based compensation.
+- Other separately identifiable employee costs not already
+  assigned to another template metric.
+
+Exclude pension costs and equity-settled share-based compensation.
+
+Do not deduct pension costs more than once. Do not include the
+same share-based compensation expense in both Share Options
+and Other Labour Costs.
+
+Record the eligible components as negative and retain the
+component-level calculation in source_fields.
 
 10. Operating Lease Payments
-    Extract operating lease rental expenses and expenses for
-    short-term or low-value leases that are recognized in operating
-    expenses, using the lease disclosure. Do not extract right-of-use
-    asset depreciation, lease-liability interest, lease principal
-    repayments, or the total lease expense when those components
-    are separately classified elsewhere. Record the expense
-    as negative.
 
-11. General Costs
-    Extract the total other operating expenses from the relevant
-    consolidated statement or detailed operating-expense note.
-    Deduct separately extracted contractor/subcontractor costs,
-    operating lease expenses, and any other components mapped to
-    dedicated template metrics, provided those components are
-    included in the reported total. Do not deduct components that
-    are not included in that total. Retain the gross total and
-    every deducted component in source_fields. Record the residual
-    expense as negative.
+Extract operating lease rental expenses and expenses for
+short-term or low-value leases recognized in operating expenses.
 
-12. Depreciation
-    Extract depreciation of property, plant and equipment and
-    right-of-use assets from the supporting disclosures or
-    cash-flow reconciliation. Combine the separately identifiable
-    depreciation components when they represent the same reporting
-    period. Exclude amortization of intangible assets, impairment
-    charges, and lease interest. Do not use a combined
-    depreciation-and-amortization amount when amortization is
-    separately mapped. Record the expense as negative.
+Use the lease disclosure to distinguish operating lease expenses
+from other lease-related amounts.
 
-13. Amortization
-    Extract amortization of intangible assets from the relevant
-    intangible-asset disclosure or supporting reconciliation.
-    Use the amortization expense recognized for the reporting
-    period. Exclude depreciation of tangible and right-of-use
-    assets, impairment charges, and additions or carrying-value
-    movements. Record the expense as negative.
+Exclude right-of-use asset depreciation, lease-liability interest,
+lease principal repayments, and amounts already classified
+under another metric.
 
-14. Interest Received - cash
-    Extract interest income actually received in cash from the
-    consolidated cash-flow statement or an equivalent explicit
-    cash-receipt disclosure. Do not substitute accrued interest
-    income from the Income Statement or finance income that has
-    not been identified as a cash receipt. Record cash received
-    as positive.
+Record the expense as negative.
 
-15. Interest Received - non-cash
-    Extract separately identifiable non-cash interest income
-    recognized during the reporting period only when the source
-    explicitly supports the non-cash classification. Do not
-    duplicate interest income already included in another
-    financial-income metric. If no distinct qualifying amount
-    is disclosed, return N/A.
+11. Operational Provisions - cash
 
-16. Interest Paid - cash
-    Extract interest expense actually paid in cash from the
-    consolidated cash-flow statement or an equivalent explicit
-    cash-payment disclosure. Do not substitute accrued finance
-    expense for cash interest paid. Where lease interest is
-    explicitly included in a combined cash interest payment,
-    do not extract it again separately. Record cash paid as
-    negative.
+Extract separately identifiable operating provision charges
+when they represent a distinct operating expense recognized
+in the reporting period.
 
-17. Interest Paid - non-cash
-    Extract separately identifiable non-cash interest expense
-    only when the supporting disclosure explicitly establishes
-    the amount and its non-cash nature. Do not classify lease
-    interest or accrued finance expense as non-cash merely
-    because it is disclosed in a lease or finance note.
-    Avoid duplication with finance expenses already included
-    in another mapped financial-income metric. If no distinct
-    qualifying amount is disclosed, return N/A.
+Eligible items may include separately disclosed charges for
+operational obligations or other qualifying operating provisions.
 
-18. Income from Other Financial Assets - cash
-    Extract finance income and finance expense presented as
-    financial results, using the relevant consolidated statement
-    and supporting notes. Where the template requires a net
-    amount, calculate finance income plus finance expense,
-    preserving the reported signs. Do not deduct Interest
-    Received - cash or Interest Paid - cash again when those
-    cash-flow amounts are separate disclosures. Do not include
-    foreign exchange movements or separately classified
-    fair-value remeasurement results in this metric.
+Do not extract expected credit loss movements, impairment
+allowances, or IFRS 9 loss allowance changes relating to trade
+receivables or financial assets as Operational Provisions.
 
-19. Income from Other Financial Assets - non-cash
-    Extract separately disclosed non-cash fair-value gains or
-    losses relating to financial assets measured at fair value
-    through profit or loss, or equivalent financial-asset
-    remeasurement categories. Use the relevant financial-results
-    note. Preserve the reported direction and sign. Do not use
-    a combined other-financial-results total when it also contains
-    foreign exchange movements or unrelated financial items.
-    Do not duplicate amounts included in the cash financial-income
-    metric.
+In particular, do not classify increases or decreases in trade
+receivable loss allowances as standalone operational provisions
+merely because they appear in an impairment or receivables note.
 
-20. Income Tax - cash
-    Extract current income tax expense from the consolidated
-    income-tax disclosure. Use the current-tax component rather
-    than the combined income-tax expense when current and deferred
-    tax are separately disclosed. Do not substitute income taxes
-    paid from the cash-flow statement. Record tax expense as
-    negative.
+Do not extract a provision balance, closing provision liability,
+or balance-sheet movement as an expense without evidence of
+a corresponding Income Statement charge.
 
-21. Income Tax - non-cash
-    Extract deferred income tax expense or benefit from the
-    income-tax disclosure. Use the deferred-tax component
-    recognized in profit or loss for the reporting period.
-    Exclude deferred tax movements recognized directly in equity
-    or other comprehensive income when they are not part of the
-    Income Statement result. Preserve the appropriate sign:
-    expense is negative and benefit is positive.
+If no separately identifiable qualifying operating provision
+expense is disclosed, return N/A.
 
-22. Extraordinary Losses - cash
-    Extract separately disclosed, identifiable non-recurring
-    or exceptional non-operating losses when their nature and
-    classification are supported by the financial statements
-    or relevant notes. This may include separately identified
-    losses arising from fair-value remeasurement of financial
-    liabilities or derivative instruments when they are
-    classified as exceptional under the template. Do not
-    classify routine operating expenses, ordinary finance
-    expenses, or foreign exchange movements as extraordinary.
-    Record losses as negative.
+12. Operational Provisions - non-cash
 
-23. Forex Gains
-    Extract the net foreign exchange gain from the relevant
-    financial-results disclosure. Prefer the reported net
-    exchange gains/(losses) line over isolated transaction
-    examples or narrative descriptions. If the net amount is
-    a gain, record it as positive. If the net amount is a loss,
-    return N/A for Forex Gains and map the loss to Forex Losses.
-    Do not duplicate the same net exchange result.
+Extract separately identifiable non-cash operating provision
+charges only when the source explicitly supports the expense
+and its non-cash classification.
 
-24. Forex Losses
-    Extract the net foreign exchange loss from the relevant
-    financial-results disclosure. Prefer the reported net
-    exchange gains/(losses) line over isolated transaction
-    examples or narrative descriptions. If the net amount is
-    a loss, record it as negative. If the net amount is a gain,
-    return N/A for Forex Losses and map the gain to Forex Gains.
-    Do not duplicate the same net exchange result.
+Do not extract IFRS 9 expected credit loss allowances,
+trade receivable impairment movements, or provision balances
+as non-cash operational provisions.
 
-25. Number of Employees
-    Extract the total employee headcount at the end of the
-    reporting period from the workforce or employee metrics
-    disclosure. Prefer closing headcount over average headcount
-    or full-time-equivalent figures when closing headcount is
-    available. Do not use contingent-worker counts, employee
-    averages, or FTE totals as substitutes for closing employee
-    headcount.
+Do not duplicate amounts already assigned to Operational
+Provisions - cash or another expense category.
+
+If no distinct qualifying amount is disclosed, return N/A.
+
+13. General Costs
+
+Extract the total other operating expenses from the consolidated
+Income Statement or the relevant operating-expense note.
+
+Deduct separately extracted contractor/subcontractor costs,
+operating lease expenses, and other dedicated expense components
+only when those components are included in the reported total.
+
+Do not deduct a component if it is outside the reported total.
+
+Do not deduct the same component more than once.
+
+Retain the original gross operating expense amount and every
+deducted component in source_fields.
+
+Record the residual expense as negative.
+
+14. Depreciation
+
+Extract depreciation of property, plant and equipment and
+right-of-use assets from the relevant supporting disclosures
+or cash-flow reconciliation.
+
+Combine separately identifiable depreciation components
+for the same reporting period.
+
+Exclude intangible asset amortization, impairment charges,
+and lease-liability interest.
+
+Do not use a combined depreciation-and-amortization amount
+when amortization is separately mapped.
+
+Record the expense as negative.
+
+15. Amortization
+
+Extract amortization of intangible assets from the relevant
+intangible-asset disclosure or supporting reconciliation.
+
+Use the amortization expense recognized for the reporting
+period.
+
+Exclude depreciation of tangible and right-of-use assets,
+impairment charges, and asset additions or carrying-value
+movements.
+
+Record the expense as negative.
+
+16. Interest Received - cash
+
+Extract interest income actually received in cash from the
+consolidated cash-flow statement or an explicit cash-receipt
+disclosure.
+
+Do not substitute accrued interest income from the Income
+Statement or finance income that has not been identified
+as a cash receipt.
+
+Record cash received as positive.
+
+17. Interest Received - non-cash
+
+Extract separately identifiable non-cash interest income
+only when the source explicitly establishes the amount
+and its non-cash nature.
+
+Do not duplicate interest income already included in another
+financial-income metric.
+
+Do not assume that accrued finance income is a separate
+non-cash interest amount without supporting evidence.
+
+If no distinct qualifying amount is disclosed, return N/A.
+
+18. Interest Paid - cash
+
+Extract interest expense actually paid in cash from the
+consolidated cash-flow statement or an explicit cash-payment
+disclosure.
+
+Do not substitute accrued finance expense for cash interest
+paid.
+
+Where lease interest is included in a combined cash interest
+payment, do not extract it again separately.
+
+Record cash paid as negative.
+
+19. Interest Paid - non-cash
+
+Extract separately identifiable non-cash interest expense
+only when the source explicitly establishes the amount
+and its non-cash nature.
+
+Do not classify lease-liability interest or accrued finance
+expense as non-cash merely because it is disclosed in a
+lease or finance note.
+
+Do not duplicate amounts already included in another
+financial-expense metric.
+
+If no distinct qualifying amount is disclosed, return N/A.
+
+20. Income from Other Financial Assets - cash
+
+Extract finance income and finance expense presented as
+financial results in the consolidated Income Statement.
+
+Use the accrual-based finance income and finance expense
+amounts from the Income Statement or their supporting notes.
+
+When the template requires a net amount, calculate:
+
+Net finance income = Finance income + Finance expense
+
+Preserve the reported signs of both components.
+
+Do not use finance income received or finance expense paid
+from the cash-flow statement as substitutes for the
+accrual-based Income Statement amounts.
+
+Do not include interest income and interest expense that
+are separately presented as operating revenue or costs
+and mapped to dedicated interest metrics.
+
+Do not deduct Interest Received - cash or Interest Paid - cash
+again from the accrual-based net finance income calculation.
+
+Do not include foreign exchange movements or separately
+classified fair-value remeasurement results in this metric.
+
+Retain finance income, finance expense, and the net calculation
+in source_fields.
+
+21. Income from Other Financial Assets - non-cash
+
+Extract separately disclosed non-cash fair-value gains or
+losses relating to financial assets measured at fair value
+through profit or loss, or equivalent financial-asset
+remeasurement categories.
+
+Use the relevant financial-results note.
+
+Preserve the reported direction and sign.
+
+Do not use a combined other-financial-results total when it
+also contains foreign exchange movements or unrelated
+financial items.
+
+Do not include fair-value movements relating to financial
+liabilities in this metric when they qualify for a separate
+extraordinary loss classification.
+
+Do not duplicate amounts included in the accrual-based
+finance income metric.
+
+22. Income Tax - cash
+
+Extract current income tax expense from the consolidated
+income-tax disclosure.
+
+Use the current-tax component recognized in profit or loss
+rather than the combined income-tax expense when current
+and deferred tax are separately disclosed.
+
+Do not substitute income taxes paid from the cash-flow
+statement for current income tax expense.
+
+Record tax expense as negative.
+
+23. Income Tax - non-cash
+
+Extract deferred income tax expense or benefit from the
+income-tax disclosure.
+
+Use the deferred-tax component recognized in profit or loss
+for the reporting period.
+
+Exclude deferred tax movements recognized directly in equity
+or other comprehensive income when they are not part of the
+Income Statement result.
+
+Preserve the appropriate sign: expense is negative and
+benefit is positive.
+
+24. Extraordinary Losses - cash
+
+Extract separately identifiable exceptional or non-recurring
+non-operating losses when their nature and classification
+are supported by the financial statements or relevant notes.
+
+This may include separately disclosed fair-value remeasurement
+losses on derivative instruments or financial liabilities
+when they represent qualifying exceptional losses under
+the template classification.
+
+Review detailed other-financial-results disclosures for
+separately identifiable derivative and financial-liability
+remeasurement losses.
+
+Do not overlook a qualifying loss merely because it is
+included within a broader other-financial-results disclosure.
+
+Do not classify routine operating expenses, ordinary finance
+expenses, foreign exchange movements, or fair-value gains
+on financial assets as extraordinary losses.
+
+Do not use an entire combined other-financial-results total
+when only one component qualifies.
+
+Record qualifying losses as negative.
+
+25. Extraordinary Losses - non-cash
+
+Extract separately identifiable non-cash exceptional losses
+only when the source supports both their exceptional nature
+and non-cash classification.
+
+This may include qualifying non-cash fair-value remeasurement
+losses on financial liabilities or derivative instruments.
+
+Do not duplicate amounts already mapped to Extraordinary
+Losses - cash or another financial result metric.
+
+If no distinct qualifying amount is disclosed, return N/A.
+
+26. Forex Gains
+
+Extract the net foreign exchange gain from the relevant
+financial-results disclosure.
+
+Prefer the reported net foreign exchange gains or losses
+over isolated transaction examples or narrative descriptions.
+
+If the net amount is a gain, record it as positive.
+
+If the net amount is a loss, return N/A for Forex Gains
+and map the loss to Forex Losses.
+
+Do not duplicate the same net foreign exchange result.
+
+27. Forex Losses
+
+Extract the net foreign exchange loss from the relevant
+financial-results disclosure.
+
+Prefer the reported net foreign exchange gains or losses
+over isolated transaction examples or narrative descriptions.
+
+If the net amount is a loss, record it as negative.
+
+If the net amount is a gain, return N/A for Forex Losses
+and map the gain to Forex Gains.
+
+Do not duplicate the same net foreign exchange result.
+
+28. Dividends - Share Capital
+29. Dividends - Personal Withdrawals
+30. Dividends - Preferred Stock
+31. Dividends - Member Capital
+
+Extract distributions or dividend amounts only when they
+are explicitly presented as qualifying Income Statement
+items under the relevant template classification.
+
+Do not extract ordinary dividends, share issuances, capital
+transactions, owner distributions, or movements in equity
+merely because they appear in the Statement of Changes
+in Equity.
+
+Do not infer personal withdrawals, preferred distributions,
+or member capital distributions from unrelated equity
+movements.
+
+If the required distribution is not explicitly disclosed
+as an eligible Income Statement item, return N/A.
+
+32. Adjustment to Retained Earnings
+
+Extract an adjustment only when it is explicitly presented
+as a qualifying Income Statement item under the template
+classification.
+
+Do not extract retained earnings movements, opening or
+closing equity balances, prior-period adjustments, or
+reclassifications from the Statement of Changes in Equity
+as Income Statement adjustments.
+
+Do not use the Statement of Changes in Equity as a substitute
+for an Income Statement disclosure.
+
+If no qualifying Income Statement adjustment is explicitly
+presented, return N/A.
+
+33. Number of Employees
+
+Extract total employee headcount at the end of the reporting
+period from the workforce or employee metrics disclosure.
+
+Prioritize the total closing employee headcount at the
+reporting date whenever it is available.
+
+Do not substitute average employee headcount, average FTE,
+closing FTE, or employee numbers for a different reporting
+period when closing headcount is disclosed.
+
+Distinguish carefully between:
+- Average headcount during the reporting period.
+- Average full-time equivalents.
+- Closing full-time equivalents.
+- Closing employee headcount.
+
+Use closing employee headcount for this metric when the
+source provides it.
+
+Do not use contingent-worker counts or unrelated workforce
+statistics as substitutes.
+
+CALCULATED SUBTOTALS
+
+Do not extract the following metrics from the financial
+statements when they are designated as calculated rows
+in the template:
+
+- GROSS INCOME
+- Sustainable EBITDA
+- EBITDA
+- EBIT
+- EBT
+- NET INCOME BEFORE EXTRAORDINARIES
+- NET INCOME
+- DIVIDENDS AND ADJUSTMENTS
+
+Return N/A for these rows and leave their calculation
+to the calculation engine.
+
+Do not populate a calculated subtotal by copying a
+similarly named source statement total. The calculation
+engine must derive it from the mapped component metrics.
 """
+
 
 WORKSHEET_RULES_MAP = {
     "Income_Statement": INCOME_STATEMENT_RULES,
