@@ -145,20 +145,33 @@ def get_user_prompt(metrics: list) -> str:
 ```python
 
 
+
 """Read the CreditLens financial spreading template from Excel."""
+
+import logging
+from typing import Any, Optional
 
 import pandas as pd
 
 from graph.graph_state import FinancialGraphState
 from template.excel_reader import read_xlsx
 
+logger = logging.getLogger(__name__)
 
-def _get_column_value(row: pd.Series, column: str):
-    """Return a cell value, converting missing values to None."""
+
+def _get_column_value(row: pd.Series, column: str) -> Optional[Any]:
+    """Return a cell value, converting missing or blank values to None."""
+    if column not in row.index:
+        return None
+
     value = row.get(column)
 
-    if pd.isna(value):
+    if value is None or pd.isna(value):
         return None
+
+    if isinstance(value, str):
+        value = value.strip()
+        return value or None
 
     return value
 
@@ -174,15 +187,16 @@ def _normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def read_creditlens_template(state: FinancialGraphState) -> dict:
-    """
-    Read worksheet metadata and financial metrics from the
-    CreditLens Excel template.
-    """
+    """Read worksheet metadata and financial metrics from Excel."""
     excel_path = state["excel_path"]
     creditlens_metrics = []
+    processed_worksheets = []
 
     try:
         creditlens_dfs = read_xlsx(excel_path)
+
+        if not creditlens_dfs:
+            raise ValueError("The Excel template contains no worksheets.")
 
         for worksheet_name, original_df in creditlens_dfs.items():
             if worksheet_name.strip().casefold() == "report_metadata":
@@ -196,16 +210,17 @@ def read_creditlens_template(state: FinancialGraphState) -> dict:
                 "Formula",
                 "Priority",
                 "Remarks",
-                "Additional Rules",
             }
 
             missing_columns = required_columns - set(pd_df.columns)
 
             if missing_columns:
                 raise ValueError(
-                    f"Missing columns in worksheet '{worksheet_name}': "
-                    f"{sorted(missing_columns)}"
+                    f"Missing required columns in worksheet "
+                    f"'{worksheet_name}': {sorted(missing_columns)}"
                 )
+
+            has_additional_rules = "Additional Rules" in pd_df.columns
 
             worksheet_description = None
             worksheet_additional_rules = None
@@ -213,7 +228,10 @@ def read_creditlens_template(state: FinancialGraphState) -> dict:
             for _, row in pd_df.iterrows():
                 variable = _get_column_value(row, "Variable")
 
-                if variable == "table_description":
+                if (
+                    isinstance(variable, str)
+                    and variable.casefold() == "table_description"
+                ):
                     worksheet_description = _get_column_value(
                         row, "Description"
                     )
@@ -222,47 +240,83 @@ def read_creditlens_template(state: FinancialGraphState) -> dict:
                     )
                     break
 
+            worksheet_metric_count = 0
+
             for _, row in pd_df.iterrows():
                 variable = _get_column_value(row, "Variable")
 
-                if not variable or variable in {
+                if not variable:
+                    continue
+
+                if isinstance(variable, str) and variable.casefold() in {
                     "table_name",
                     "table_description",
                 }:
                     continue
 
-                creditlens_metrics.append(
-                    {
-                        "worksheet": worksheet_name,
-                        "worksheet_description": worksheet_description,
-                        "worksheet_additional_rules": (
-                            worksheet_additional_rules
-                        ),
-                        "row_id": _get_column_value(row, "No"),
-                        "variable": variable,
-                        "description": _get_column_value(
-                            row, "Description"
-                        ),
-                        "formula": _get_column_value(row, "Formula"),
-                        "priority": _get_column_value(row, "Priority"),
-                        "remarks": _get_column_value(row, "Remarks"),
-                        "additional_rules": _get_column_value(
-                            row, "Additional Rules"
-                        ),
-                    }
+                additional_rules = (
+                    _get_column_value(row, "Additional Rules")
+                    if has_additional_rules
+                    else None
                 )
+
+                metric = {
+                    "worksheet": worksheet_name,
+                    "worksheet_description": worksheet_description,
+                    "worksheet_additional_rules": (
+                        worksheet_additional_rules
+                    ),
+                    "row_id": _get_column_value(row, "No"),
+                    "variable": variable,
+                    "description": _get_column_value(
+                        row, "Description"
+                    ),
+                    "formula": _get_column_value(row, "Formula"),
+                    "priority": _get_column_value(row, "Priority"),
+                    "remarks": _get_column_value(row, "Remarks"),
+                    "additional_rules": additional_rules,
+                }
+
+                creditlens_metrics.append(metric)
+                worksheet_metric_count += 1
+
+            processed_worksheets.append(worksheet_name)
+
+            logger.info(
+                "Loaded worksheet '%s': %d metrics | "
+                "Additional Rules column: %s",
+                worksheet_name,
+                worksheet_metric_count,
+                "present" if has_additional_rules else "not present",
+            )
+
+        if not creditlens_metrics:
+            raise ValueError(
+                "No financial metrics were found in the Excel template."
+            )
+
+        logger.info(
+            "CreditLens template loaded successfully: "
+            "%d metrics across %d worksheets.",
+            len(creditlens_metrics),
+            len(processed_worksheets),
+        )
 
         return {
             "excel_data": creditlens_metrics,
             "errors": [],
         }
 
-    except Exception as e:
+    except Exception as exc:
+        logger.exception(
+            "Failed to read CreditLens template: %s",
+            excel_path,
+        )
+
         return {
             "excel_data": [],
-            "errors": [f"Excel read error: {str(e)}"],
+            "errors": [f"Excel read error: {str(exc)}"],
         }
-
 ```
 
 ### NODE
