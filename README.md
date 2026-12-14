@@ -912,13 +912,15 @@ def _extract_metric_pass(
 
             # Pass the complete metric metadata, including both levels
             # of Additional Rules, to the prompt builder.
+
+
             metric_prompt = get_user_prompt([metric])
 
             user_prompt = build_rag_recovery_user_prompt(
-                user_prompt=metric_prompt,
-                years=years,
-                context=context,
-                already_extracted=already_extracted,
+            metric_prompt=metric_prompt,
+            years=years,
+            context=context,
+            already_extracted=already_extracted,
             )
 
             messages = [
