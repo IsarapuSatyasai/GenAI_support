@@ -23,8 +23,6 @@ RAG_RECOVERY_SYSTEM_PROMPT = """You are a senior financial spreading analyst map
 """
 
 
-
-
 INCOME_STATEMENT_RULES = """
 Apply the following metric-specific rules when extracting Income
 Statement metrics. Use consolidated financial statements and their
@@ -69,6 +67,25 @@ GENERAL EXTRACTION PRINCIPLES
 10. Apply the template sign convention consistently:
     income and gains are positive; expenses and losses are negative.
     Preserve the appropriate sign for tax benefits and other credits.
+
+11. Before assigning a value to a metric, review all relevant
+    retrieved context sections, not only the primary statement
+    or the first matching disclosure.
+
+12. When a metric requires multiple components, verify that each
+    required component has been considered before calculating
+    or assigning the result.
+
+13. Use supporting disclosures when they provide a more specific
+    breakdown than the consolidated statement.
+
+14. Do not assume that a component is absent merely because it
+    is not present in the primary statement.
+
+15. Do not invent missing components or derive amounts from
+    unrelated disclosures. If required supporting information
+    is not available in the retrieved context, return N/A rather
+    than manufacturing a complete calculation.
 
 METRIC-SPECIFIC RULES
 
@@ -186,33 +203,52 @@ Record the expense as negative.
 
 9. Other Labour Costs
 
-Extract employee-related expenses not already captured under
-Salaries, Pension Costs, or Share Options.
+Extract employee-related expenses that are not already captured
+under Salaries, Pension Costs, or Share Options.
 
-Relevant components may include employer social security
-contributions, payroll-related employee costs, and cash-settled
-share-based compensation.
-
-Use the detailed employee-benefit and share-based payment
-disclosures to identify each component separately.
-
-When social security and pension are reported together, do not
-use the combined amount as Other Labour Costs.
-
-Calculate the residual using only the eligible components:
-- Social security and equivalent employer payroll costs.
+Relevant components may include:
+- Employer social security contributions.
+- Employer payroll-related costs.
 - Cash-settled share-based compensation.
-- Other separately identifiable employee costs not already
-  assigned to another template metric.
+- Other separately identifiable employee benefit expenses
+  not mapped to another template metric.
 
-Exclude pension costs and equity-settled share-based compensation.
+Use both employee-benefit disclosures and supporting
+share-based payment disclosures when identifying the components.
 
-Do not deduct pension costs more than once. Do not include the
-same share-based compensation expense in both Share Options
-and Other Labour Costs.
+Do not rely exclusively on the combined employee expense
+line presented in the Income Statement or employee-benefit note.
 
-Record the eligible components as negative and retain the
-component-level calculation in source_fields.
+When a combined social security and pension amount is reported,
+identify the separately disclosed pension component and exclude
+it from Other Labour Costs.
+
+Review the share-based payment disclosures to distinguish
+cash-settled and equity-settled compensation.
+
+Include cash-settled share-based compensation only when the
+source identifies an expense recognized for the reporting
+period and it is not already included in another extracted
+employee-cost component.
+
+Do not use cash-flow reconciliation add-backs as additional
+expenses without confirming the corresponding recognized
+employee expense.
+
+Calculate Other Labour Costs from the eligible, separately
+identifiable components.
+
+Do not deduct pension costs twice, and do not duplicate
+share-based compensation already assigned to Share Options.
+
+If a relevant component is disclosed in another retrieved
+source section, use that disclosure rather than omitting it
+because it appears outside the primary employee-benefit note.
+
+Retain every included component, its source description,
+and the calculation in source_fields.
+
+Record expenses as negative.
 
 10. Operating Lease Payments
 
@@ -238,8 +274,8 @@ Eligible items may include separately disclosed charges for
 operational obligations or other qualifying operating provisions.
 
 Do not extract expected credit loss movements, impairment
-allowances, or IFRS 9 loss allowance changes relating to trade
-receivables or financial assets as Operational Provisions.
+allowances, or IFRS 9 loss allowance changes relating to
+trade receivables or financial assets as Operational Provisions.
 
 In particular, do not classify increases or decreases in trade
 receivable loss allowances as standalone operational provisions
@@ -373,34 +409,50 @@ If no distinct qualifying amount is disclosed, return N/A.
 
 20. Income from Other Financial Assets - cash
 
-Extract finance income and finance expense presented as
-financial results in the consolidated Income Statement.
+Extract accrual-based finance income and finance expense
+recognized in the consolidated Income Statement.
 
-Use the accrual-based finance income and finance expense
-amounts from the Income Statement or their supporting notes.
+Use the Income Statement and relevant supporting financial
+disclosures as the primary sources.
 
-When the template requires a net amount, calculate:
+Identify finance income and finance expense separately.
+Where the template requires a net amount, calculate:
 
-Net finance income = Finance income + Finance expense
+Net finance amount = Finance income + Finance expense
 
 Preserve the reported signs of both components.
 
-Do not use finance income received or finance expense paid
-from the cash-flow statement as substitutes for the
+Do not substitute cash-flow statement amounts such as
+finance income received or finance expense paid for the
 accrual-based Income Statement amounts.
 
-Do not include interest income and interest expense that
-are separately presented as operating revenue or costs
-and mapped to dedicated interest metrics.
+Do not select a cash-flow receipt or payment merely because
+the template metric contains the word "cash".
 
-Do not deduct Interest Received - cash or Interest Paid - cash
-again from the accrual-based net finance income calculation.
+Distinguish finance income and finance expense from:
+- Interest income and expense separately classified as
+  operating revenue or costs.
+- Foreign exchange gains or losses.
+- Fair-value remeasurement gains or losses.
+- Other separately classified financial results.
 
-Do not include foreign exchange movements or separately
-classified fair-value remeasurement results in this metric.
+Do not use a broader net finance income subtotal if it
+includes additional financial-result categories that are
+mapped to separate template metrics.
 
-Retain finance income, finance expense, and the net calculation
+Do not deduct separately mapped cash interest receipts
+or payments again from the accrual-based finance calculation.
+
+If the finance income and finance expense components are
+available in different retrieved source sections, consider
+both before determining the result.
+
+Retain the original finance income, finance expense,
+their source descriptions, and the net calculation
 in source_fields.
+
+If the required accrual-based components cannot be
+identified reliably, return N/A.
 
 21. Income from Other Financial Assets - non-cash
 
@@ -447,8 +499,8 @@ Use the deferred-tax component recognized in profit or loss
 for the reporting period.
 
 Exclude deferred tax movements recognized directly in equity
-or other comprehensive income when they are not part of the
-Income Statement result.
+or other comprehensive income when they are not part of
+the Income Statement result.
 
 Preserve the appropriate sign: expense is negative and
 benefit is positive.
@@ -564,27 +616,38 @@ presented, return N/A.
 
 33. Number of Employees
 
-Extract total employee headcount at the end of the reporting
-period from the workforce or employee metrics disclosure.
+Extract the total employee headcount at the end of the
+reporting period from the relevant workforce disclosure.
 
-Prioritize the total closing employee headcount at the
-reporting date whenever it is available.
+When multiple employee measures are presented, distinguish
+between:
 
-Do not substitute average employee headcount, average FTE,
-closing FTE, or employee numbers for a different reporting
-period when closing headcount is disclosed.
+- Average employee headcount during the reporting period.
+- Average full-time equivalent employees.
+- Closing full-time equivalent employees.
+- Total employee headcount at the reporting date.
 
-Distinguish carefully between:
-- Average headcount during the reporting period.
-- Average full-time equivalents.
-- Closing full-time equivalents.
-- Closing employee headcount.
+Use total closing employee headcount for this metric
+whenever it is explicitly disclosed.
 
-Use closing employee headcount for this metric when the
-source provides it.
+Do not select the first employee count encountered in
+a table or assume that the average headcount represents
+the reporting-date workforce.
 
-Do not use contingent-worker counts or unrelated workforce
-statistics as substitutes.
+Review the complete employee metrics table and compare
+the descriptions associated with each reported value
+before selecting the amount.
+
+Do not substitute average headcount, average FTE,
+closing FTE, contingent-worker counts, or other workforce
+statistics when closing employee headcount is available.
+
+Retain the exact source description identifying the
+selected headcount measure in source_fields.
+
+If closing employee headcount is not disclosed, do not
+silently substitute another measure. Return N/A unless
+the template explicitly permits an alternative measure.
 
 CALCULATED SUBTOTALS
 
