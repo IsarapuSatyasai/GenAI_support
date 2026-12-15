@@ -1109,6 +1109,7 @@ def _extract_metric_pass(
     retrieve_k: int,
     rerank_top_n: int,
     errors: List[str],
+    excel_data: List[Dict[str, Any]],
 ) -> None:
     do_rerank = getattr(settings, "rag_rerank_enabled", True)
     rerank_model = settings.rag_rerank_model
@@ -1179,9 +1180,10 @@ def _extract_metric_pass(
                 SystemMessage(content=RAG_RECOVERY_SYSTEM_PROMPT),
                 HumanMessage(
                     content=build_rag_recovery_user_prompt(
-                        user_prompt,
-                        years,
-                        context,
+                        user_prompt=user_prompt,
+                        years=years,
+                        context=context,
+                        excel_data=excel_data,
                         worksheet=worksheet,
                         already_extracted=already_extracted,
                     )
@@ -1207,7 +1209,7 @@ def _extract_metric_pass(
 
 
 def rag_recovery(state: FinancialGraphState) -> dict:
-    excel_data = list(state.get("excel_data", []) or [])
+    template_data = list(state.get("excel_data", []) or [])
     selected_pages = sorted(
         state.get("selected_pages", []) or [],
         key=lambda p: (
@@ -1219,7 +1221,16 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     errors = list(state.get("errors", []) or [])
 
     if TEST_SHEET:
-        excel_data = [m for m in excel_data if m.get("worksheet") == TEST_SHEET]
+        template_data = [
+            item for item in template_data
+            if item.get("worksheet") == TEST_SHEET
+        ]
+
+    excel_data = [
+        item for item in template_data
+        if item.get("rule_type") != "general"
+        and item.get("variable") not in ("table_name", "table_description")
+    ]
 
     if not selected_pages:
         empty = [_empty_answer(m) for m in excel_data]
@@ -1312,6 +1323,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         retrieve_k=retrieve_k,
         rerank_top_n=rerank_top_n,
         errors=errors,
+        excel_data=template_data,
     )
 
     # Pass 2: deterministic recovery pass with wider recall for any metrics still N/A across all years
@@ -1339,6 +1351,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
             retrieve_k=retrieve_k * 2,
             rerank_top_n=rerank_top_n + 4,
             errors=errors,
+            excel_data=template_data,
         )
 
     _enforce_income_statement_signs(answers_by_year)
