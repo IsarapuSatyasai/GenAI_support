@@ -1223,11 +1223,17 @@ def _extract_metric_pass(
 def rag_recovery(state: FinancialGraphState) -> dict:
     template_data = list(state.get("excel_data", []) or [])
     selected_pages = sorted(
-        state.get("selected_pages", []) or [],
-        key=lambda p: (
-            _safe_int(p.get("page_number") if p.get("page_number") is not None else p.get("page"), 0),
-            p.get("text") or p.get("content") or p.get("page_content") or "",
+    state.get("selected_pages", []) or [],
+    key=lambda p: (
+        _safe_int(
+            p.get("page_number")
+            if p.get("page_number") is not None
+            else p.get("page"),
+            0,
         ),
+        p.get("text") or p.get("content") or p.get("page_content") or "",
+    ),
+    reverse=True,
     )
     selected_pages = _filter_consolidated_pages(selected_pages)
     errors = list(state.get("errors", []) or [])
