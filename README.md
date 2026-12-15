@@ -278,8 +278,10 @@ _NUMBER_RE = re.compile(
     r"(?<![\w])(?:\(\s*)?[-+]?\d+(?:[,.\s]\d{3})*(?:[,.]\d+)?\s*\)?(?![\w])"
 )
 _TABLE_HINT_RE = re.compile(
-    r"(?:^|\n)\s*(?:consolidated\s+(?:statement|balance\s+sheet|income|profit|cash\s*flow)|"
-    r"statement\s+of\s+financial\s+position|notes?\s+to\s+the\s+(?:consolidated\s+)?financial\s+statements|"
+    r"(?:^|\n)\s*(?:consolidated\s+(?:statement|balance\s+sheet|"
+    r"income|profit|cash\s*flow)|"
+    r"statement\s+of\s+financial\s+position|"
+    r"notes?\s+to\s+the\s+(?:consolidated\s+)?financial\s+statements|"
     r"(?:as\s+at|year\s+ended)\s+\d{1,2})",
     re.IGNORECASE,
 )
@@ -288,19 +290,22 @@ _UNIT_RE = re.compile(
     re.IGNORECASE,
 )
 _COMPANY_STATEMENT_RE = re.compile(
-    r"\bcompany\s+statement\s+of\b|\bcompany\s+financial\s+statements?\b|"
+    r"\bcompany\s+statement\s+of\b|"
+    r"\bcompany\s+financial\s+statements?\b|"
     r"\bnotes\s+to\s+the\s+company\s+financial\b|"
     r"\bparent\s+company\s+(?:balance\s+sheet|income\s+statement)\b",
     re.IGNORECASE,
 )
 _COMPANY_SECTION_RE = re.compile(
     r"\bcompany\s+financial\s+statements?\b|"
-    r"\bcompany\s+statement\s+of\s+(?:financial\s+position|comprehensive\s+income|income)\b|"
+    r"\bcompany\s+statement\s+of\s+(?:financial\s+position|"
+    r"comprehensive\s+income|income)\b|"
     r"\bparent\s+company\s+financial\s+statements?\b",
     re.IGNORECASE,
 )
 _CONSOLIDATED_RE = re.compile(
-    r"\bconsolidated\s+(?:statement|statements|balance\s+sheet|income|financial\s+statements?|profit|cash\s*flows?)\b",
+    r"\bconsolidated\s+(?:statement|statements|balance\s+sheet|income|"
+    r"financial\s+statements?|profit|cash\s*flows?)\b",
     re.IGNORECASE,
 )
 _PRIMARY_TITLE_RE = re.compile(
@@ -310,11 +315,12 @@ _PRIMARY_TITLE_RE = re.compile(
     re.IGNORECASE,
 )
 _CALCULATED_RULE_RE = re.compile(
-    r"\bcalculated\s+(?:subtotal|metric)\b.*?\bdo\s+not\s+extract\b",
+    r"\bcalculated\b.{0,120}\bdo\s+not\s+extract\b",
     re.IGNORECASE | re.DOTALL,
 )
 _FORMULA_RULE_RE = re.compile(
-    r"\bformula\s*:\s*(.+?)(?=\.\s+(?:Use|Treat|Do|Exclude|A verified|Verified|Retain|This|If|When)\b|$)",
+    r"\bformula\s*:\s*(.+?)(?=\.\s+(?:Use|Treat|Do|Exclude|A verified|"
+    r"Verified|Retain|This|If|When|Never)\b|$)",
     re.IGNORECASE | re.DOTALL,
 )
 _STOP_WORDS = {
@@ -324,10 +330,10 @@ _STOP_WORDS = {
     "they", "have", "has", "had", "was", "were", "are", "is", "be",
     "been", "being", "not", "but", "or", "as", "at", "by", "of", "to",
     "in", "on", "an", "a", "any", "all", "each", "other", "total",
-    "amount", "amounts", "value", "values", "line", "lines", "item",
-    "items", "metric", "metrics", "template", "source", "reported", "report",
-    "company", "business", "current", "period", "year", "years", "financial",
-    "statement", "statements", "cost", "costs", "expense", "expenses",
+    "amount", "amounts", "value", "values", "line", "lines", "item", "items",
+    "metric", "metrics", "template", "source", "reported", "report", "company",
+    "business", "current", "period", "year", "years", "financial", "statement",
+    "statements", "must", "should", "will", "may", "can", "only", "when",
 }
 
 
@@ -347,7 +353,10 @@ def _normalize_text(value: Any) -> str:
 
 def _page_text(page: Dict[str, Any]) -> str:
     return str(
-        page.get("text") or page.get("content") or page.get("page_content") or ""
+        page.get("text")
+        or page.get("content")
+        or page.get("page_content")
+        or ""
     )
 
 
@@ -382,14 +391,11 @@ def _safe_hyperlink(page_number: Any, source_link: str) -> str:
 def _as_text_list(value: Any) -> List[str]:
     if value is None:
         return []
-    if isinstance(value, str):
-        values = [value]
-    else:
-        try:
-            values = list(value)
-        except TypeError:
-            values = [value]
-    return [str(item).strip() for item in values if str(item).strip()]
+    values = [value] if isinstance(value, str) else value
+    try:
+        return [str(item).strip() for item in values if str(item).strip()]
+    except TypeError:
+        return [str(values).strip()] if str(values).strip() else []
 
 
 def _signed_number(value: Any) -> Optional[float]:
@@ -397,7 +403,7 @@ def _signed_number(value: Any) -> Optional[float]:
     if not text or text.upper() in {"N/A", "NA", "NONE", "NULL"}:
         return None
 
-    token = text.replace(" ", "")
+    token = re.sub(r"\s+", "", text)
     negative = (token.startswith("(") and token.endswith(")")) or token.startswith("-")
     token = token.strip("() +-+")
     if not token:
@@ -410,17 +416,19 @@ def _signed_number(value: Any) -> Optional[float]:
     elif token.count(",") + token.count(".") > 1:
         mark = "," if token.rfind(",") > token.rfind(".") else "."
         parts = token.split(mark)
-        if len(parts[-1]) == 3:
-            token = "".join(parts)
-        else:
-            token = "".join(parts[:-1]) + "." + parts[-1]
+        token = (
+            "".join(parts)
+            if len(parts[-1]) == 3
+            else "".join(parts[:-1]) + "." + parts[-1]
+        )
     elif "," in token or "." in token:
         mark = "," if "," in token else "."
         left, right = token.rsplit(mark, 1)
-        if len(right) == 3 and left.isdigit():
-            token = left + right
-        else:
-            token = left + "." + right
+        token = (
+            left + right
+            if len(right) == 3 and left.isdigit()
+            else left + "." + right
+        )
 
     try:
         number = float(token)
@@ -438,30 +446,47 @@ def _numeric_values(text: str) -> List[float]:
     return values
 
 
-def _amount_is_supported(answer: Any, source_fields: List[str], source_text: str) -> bool:
-    answer_value = _signed_number(answer)
-    if answer_value is None:
-        return False
-
-    if not source_fields:
-        return False
-
-    field_values = [
-        number for field in source_fields
-        for number in _numeric_values(field)
-    ]
-    return any(
-        math.isclose(abs(answer_value), abs(value), rel_tol=1e-6, abs_tol=0.5)
-        for value in field_values
-    )
-
-
 def _format_signed(value: float) -> str:
     return f"({abs(value):,.0f})" if value < 0 else f"{value:,.0f}"
 
 
-def _format_source_fields(raw_fields: Any) -> List[str]:
+def _format_source_fields(raw_fields: Any, answer: str = "") -> List[str]:
     return _as_text_list(raw_fields)
+
+
+def _get_metric_rules(metric: Dict[str, Any]) -> str:
+    return str(metric.get("additional_rules") or "").strip()
+
+
+def _worksheet_general_rules(
+    template_data: List[Dict[str, Any]],
+    worksheet: str,
+) -> List[Dict[str, Any]]:
+    worksheet_key = _normalize_name(worksheet)
+    return [
+        item for item in template_data
+        if _normalize_name(item.get("worksheet")) == worksheet_key
+        and item.get("rule_type") == "general"
+        and str(item.get("additional_rules") or "").strip()
+    ]
+
+
+def _prompt_rules_for_metric(
+    metric: Dict[str, Any],
+    template_data: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    worksheet_key = _normalize_name(metric.get("worksheet"))
+    variable_key = _normalize_name(metric.get("variable"))
+    general_rules = _worksheet_general_rules(
+        template_data, str(metric.get("worksheet") or "")
+    )
+    metric_rules = [
+        item for item in template_data
+        if _normalize_name(item.get("worksheet")) == worksheet_key
+        and _normalize_name(item.get("variable")) == variable_key
+        and item.get("rule_type") != "general"
+    ]
+    return general_rules + metric_rules
 
 
 def _is_company_statement_text(text: str) -> bool:
@@ -477,7 +502,6 @@ def _filter_consolidated_pages(pages: List[Dict[str, Any]]) -> List[Dict[str, An
         _CONSOLIDATED_RE.search(_page_text(page)[:1800])
         for page in pages
     )
-
     if not has_consolidated:
         return [
             page for page in pages
@@ -486,30 +510,23 @@ def _filter_consolidated_pages(pages: List[Dict[str, Any]]) -> List[Dict[str, An
 
     filtered = []
     in_company_section = False
-
     for page in pages:
         text = _page_text(page)
         head = text[:1800]
-        if (
-            _COMPANY_SECTION_RE.search(head)
-            and not _CONSOLIDATED_RE.search(head)
-        ):
+        if _COMPANY_SECTION_RE.search(head) and not _CONSOLIDATED_RE.search(head):
             in_company_section = True
         if not in_company_section and not _is_company_statement_text(text):
             filtered.append(page)
-
     return filtered
 
 
-def _primary_statement_docs(pages: List[Dict[str, Any]]) -> List[Document]:
-    documents = []
-    seen_pages = set()
-
+def identify_primary_statement_documents(pages: List[Dict[str, Any]]) -> List[Document]:
+    """Identify consolidated primary statements without worksheet-specific mappings."""
+    documents, seen_pages = [], set()
     for page in pages:
         text = _page_text(page)
         lines = [line.strip() for line in text.splitlines() if line.strip()]
         page_number = _page_number(page)
-
         if (
             len(lines) < 2
             or not _PRIMARY_TITLE_RE.match(lines[0])
@@ -518,7 +535,6 @@ def _primary_statement_docs(pages: List[Dict[str, Any]]) -> List[Document]:
             or _is_company_statement_text(text)
         ):
             continue
-
         seen_pages.add(page_number)
         documents.append(
             Document(
@@ -526,7 +542,6 @@ def _primary_statement_docs(pages: List[Dict[str, Any]]) -> List[Document]:
                 metadata={"page_number": page_number, "is_primary": True},
             )
         )
-
     return documents
 
 
@@ -536,7 +551,7 @@ def _build_inmemory_index(
     chunk_size: int,
     chunk_overlap: int,
     page_char_limit: int,
-    primary_page_numbers: Set[int],
+    primary_page_numbers: Optional[Set[int]] = None,
 ) -> Optional[Chroma]:
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=chunk_size,
@@ -544,30 +559,27 @@ def _build_inmemory_index(
         separators=["\n\n", "\n", ". ", " ", ""],
     )
     documents = []
+    primary_page_numbers = primary_page_numbers or set()
 
     for page in selected_pages:
         text = _page_text(page)
         if not text.strip() or _is_company_statement_text(text):
             continue
-
         page_number = _page_number(page)
         categories = page.get("categories") or []
         metadata = {
             "page_number": page_number,
             "is_primary": page_number in primary_page_numbers,
-            "categories": ",".join(map(str, categories))
-            if isinstance(categories, list)
-            else str(categories),
+            "categories": (
+                ",".join(map(str, categories))
+                if isinstance(categories, list)
+                else str(categories)
+            ),
         }
-
         if len(text) <= page_char_limit:
-            documents.append(
-                Document(page_content=text, metadata=metadata)
-            )
+            documents.append(Document(page_content=text, metadata=metadata))
         else:
-            documents.extend(
-                splitter.create_documents([text], metadatas=[metadata])
-            )
+            documents.extend(splitter.create_documents([text], metadatas=[metadata]))
 
     if not documents:
         return None
@@ -580,50 +592,44 @@ def _build_inmemory_index(
     )
 
 
-def _metric_query_text(metric: Dict[str, Any]) -> str:
-    parts = (
+def extract_metric_search_terms(metric: Dict[str, Any]) -> List[str]:
+    """Build generic retrieval terms from template metadata, not metric dictionaries."""
+    values = [
         metric.get("variable"),
         metric.get("description"),
         metric.get("remarks"),
-    )
-    return re.sub(
-        r"\s+",
-        " ",
-        " ".join(str(part).strip() for part in parts if part),
-    )[:1400].strip()
+        metric.get("search_terms"),
+        metric.get("keywords"),
+    ]
+    text = " ".join(" ".join(_as_text_list(value)) for value in values if value)
+    tokens = re.findall(r"[a-z][a-z0-9&'/-]{2,}", _normalize_text(text))
+    return list(dict.fromkeys(token for token in tokens if token not in _STOP_WORDS))
 
 
-def _metric_label_terms(metric: Dict[str, Any]) -> List[str]:
-    label_text = " ".join(
-        str(metric.get(key) or "")
-        for key in ("variable", "description", "remarks")
-    )
-    tokens = re.findall(r"[a-z][a-z0-9&'/-]{2,}", _normalize_text(label_text))
-    return list(dict.fromkeys(
-        token for token in tokens
-        if token not in _STOP_WORDS and not token.isdigit()
-    ))
-
-
-def _build_retrieval_query(metric: Dict[str, Any]) -> str:
-    return _metric_query_text(metric)
+def build_metric_retrieval_query(metric: Dict[str, Any]) -> str:
+    """Build a focused query from metric definitions and optional keywords."""
+    parts = [
+        metric.get("variable"),
+        metric.get("description"),
+        metric.get("remarks"),
+        " ".join(_as_text_list(metric.get("search_terms"))),
+        " ".join(_as_text_list(metric.get("keywords"))),
+    ]
+    query = " ".join(str(part).strip() for part in parts if part)
+    return re.sub(r"\s+", " ", query).strip()[:1600]
 
 
 def _table_structure_score(text: str) -> float:
     lines = [line for line in (text or "").splitlines() if line.strip()]
     if not lines:
         return 0.0
-
     numeric_lines = sum(bool(_NUMBER_RE.search(line)) for line in lines)
-    multi_number_lines = sum(
-        len(_NUMBER_RE.findall(line)) >= 2 for line in lines
-    )
+    multi_number_lines = sum(len(_NUMBER_RE.findall(line)) >= 2 for line in lines)
     density = numeric_lines / len(lines)
     multi_density = multi_number_lines / len(lines)
     year_score = min(len(_YEAR_RE.findall(text)) / 3, 1.0)
     unit_score = float(bool(_UNIT_RE.search(text)))
     heading_score = float(bool(_TABLE_HINT_RE.search(text)))
-
     return min(
         0.35 * min(density / 0.25, 1.0)
         + 0.25 * min(multi_density / 0.15, 1.0)
@@ -638,7 +644,10 @@ def _label_match_score(text: str, labels: List[str]) -> float:
     if not labels:
         return 0.0
     normalized = _normalize_text(text)
-    hits = sum(bool(re.search(rf"(?<!\w){re.escape(term)}(?!\w)", normalized)) for term in labels)
+    hits = sum(
+        bool(re.search(rf"(?<!\w){re.escape(term)}(?!\w)", normalized))
+        for term in labels
+    )
     return hits / len(labels)
 
 
@@ -648,16 +657,13 @@ def _reranker(model_name: str) -> CrossEncoder:
 
 
 def _cross_encoder_scores(
-    docs: List[Document],
-    query: str,
-    model_name: str,
+    docs: List[Document], query: str, model_name: str
 ) -> List[float]:
     if not docs:
         return []
     try:
-        scores = _reranker(model_name).predict(
-            [(query, doc.page_content) for doc in docs]
-        )
+        pairs = [(query, doc.page_content) for doc in docs]
+        scores = _reranker(model_name).predict(pairs)
         return [float(score) for score in scores]
     except Exception:
         logger.exception("Cross-encoder reranking failed; using neutral scores")
@@ -684,41 +690,73 @@ def rerank_financial_chunks(
     w_table: float = 0.25,
     w_label: float = 0.20,
     w_primary: float = 0.10,
+    use_cross_encoder: bool = True,
 ) -> List[Document]:
-    docs = [
+    candidates = [
         doc for doc in docs
         if not _is_company_statement_text(doc.page_content or "")
     ]
-    if not docs:
+    if not candidates:
         return []
 
-    semantic_scores = _minmax(
-        _cross_encoder_scores(docs, query, model_name)
+    semantic = (
+        _minmax(_cross_encoder_scores(candidates, query, model_name))
+        if use_cross_encoder else [0.0] * len(candidates)
     )
-    labels = _metric_label_terms(metric)
-    weight_total = max(w_semantic + w_table + w_label + w_primary, 1e-9)
+    labels = extract_metric_search_terms(metric)
+    weights = (w_semantic, w_table, w_label, w_primary)
+    weight_total = max(sum(weights), 1e-9)
     scored = []
 
-    for index, doc in enumerate(docs):
+    for index, doc in enumerate(candidates):
         text = doc.page_content or ""
-        primary_score = float(bool((doc.metadata or {}).get("is_primary")))
         score = (
-            w_semantic * semantic_scores[index]
+            w_semantic * semantic[index]
             + w_table * _table_structure_score(text)
             + w_label * _label_match_score(text, labels)
-            + w_primary * primary_score
+            + w_primary * float(bool((doc.metadata or {}).get("is_primary")))
         ) / weight_total
         page_number = _safe_int((doc.metadata or {}).get("page_number"))
         scored.append((score, page_number, doc))
 
     scored.sort(
         key=lambda item: (
-            -round(item[0], 5),
-            item[1],
-            item[2].page_content or "",
+            -round(item[0], 5), item[1], item[2].page_content or ""
         )
     )
     return [doc for _, _, doc in scored[:top_n]]
+
+
+def identify_relevant_statement_documents(
+    retrieved_docs: List[Document],
+    primary_docs: List[Document],
+    query: str,
+    metric: Dict[str, Any],
+    model_name: str,
+    top_n: int,
+    weights: Tuple[float, float, float, float],
+    use_cross_encoder: bool = True,
+) -> List[Document]:
+    """Rank retrieved chunks and primary statements together; no worksheet-name map."""
+    unique_docs = []
+    seen = set()
+    for doc in retrieved_docs + primary_docs:
+        key = (_safe_int((doc.metadata or {}).get("page_number")), doc.page_content)
+        if key not in seen and not _is_company_statement_text(doc.page_content or ""):
+            unique_docs.append(doc)
+            seen.add(key)
+    return rerank_financial_chunks(
+        unique_docs,
+        query,
+        metric=metric,
+        model_name=model_name,
+        top_n=top_n,
+        w_semantic=weights[0],
+        w_table=weights[1],
+        w_label=weights[2],
+        w_primary=weights[3],
+        use_cross_encoder=use_cross_encoder,
+    )
 
 
 def _format_already_extracted(
@@ -727,31 +765,25 @@ def _format_already_extracted(
     minimum_confidence: float,
 ) -> str:
     lines = []
-    normalized_worksheet = _normalize_name(worksheet)
-
+    worksheet_key = _normalize_name(worksheet)
     for year, items in answers_by_year.items():
         entries = []
         for item in items:
             if (
-                _normalize_name(item.get("worksheet")) != normalized_worksheet
+                _normalize_name(item.get("worksheet")) != worksheet_key
                 or item.get("rag_extracted") != "Yes"
                 or str(item.get("answer") or "").upper()
                 in {"N/A", "NA", "NONE", "NULL"}
+                or _safe_float(item.get("confidence")) < minimum_confidence
             ):
                 continue
-
-            if _safe_float(item.get("confidence")) < minimum_confidence:
-                continue
-
             source = "; ".join(_as_text_list(item.get("source_fields")))
             entries.append(
                 f"{item.get('variable')}={item.get('answer')}; source={source}"
             )
-
         if entries:
             label = str(year) if year is not None else "Latest"
             lines.append(f"{label}: " + " | ".join(entries))
-
     return "\n".join(lines)
 
 
@@ -778,10 +810,7 @@ def _resolve_year(value: Any, years: List[Any]) -> Any:
     if value in years:
         return value
     normalized = str(value).strip()
-    return next(
-        (year for year in years if str(year).strip() == normalized),
-        None,
-    )
+    return next((year for year in years if str(year).strip() == normalized), None)
 
 
 def _tokenize_evidence(text: str) -> Set[str]:
@@ -799,89 +828,249 @@ def _tokenize_evidence(text: str) -> Set[str]:
 
 
 def _metric_evidence_terms(metric: Dict[str, Any]) -> Set[str]:
-    return set(_metric_label_terms(metric))
+    text = " ".join(
+        str(metric.get(key) or "")
+        for key in ("variable", "description", "remarks", "search_terms", "keywords")
+    )
+    return _tokenize_evidence(text)
 
 
 def _evidence_relevance_score(metric: Dict[str, Any], evidence: str) -> float:
+    terms = _metric_evidence_terms(metric)
     evidence_terms = _tokenize_evidence(evidence)
-    label_terms = _metric_evidence_terms(metric)
-    rule_text = str(metric.get("additional_rules") or "")
-    first_sentence = re.split(r"(?<=[.!?])\s+", rule_text, maxsplit=1)[0]
-    rule_terms = _tokenize_evidence(first_sentence)
-
-    label_score = (
-        len(label_terms & evidence_terms) / len(label_terms)
-        if label_terms else 0.0
-    )
-    rule_score = (
-        len(rule_terms & evidence_terms) / len(rule_terms)
-        if rule_terms else 0.0
-    )
-    return max(label_score, rule_score)
+    if not terms:
+        return 1.0
+    return len(terms & evidence_terms) / len(terms)
 
 
-def _excluded_phrases(rule_text: str) -> List[Set[str]]:
+def _extract_excluded_phrases(rule_text: str) -> List[Set[str]]:
     patterns = (
         r"\bexclude\s+(.+?)(?=\.|;|$)",
         r"\b(?:do not include|never include)\s+(.+?)(?=\bunless\b|\.|;|$)",
         r"\bdo not substitute\s+(.+?)(?=\.|;|$)",
         r"\bdo not use\s+(.+?)\s+as\s+(?:a\s+)?(?:substitute|proxy|replacement)\b",
     )
-    phrases = []
-
+    phrases, seen = [], set()
     for pattern in patterns:
         for match in re.finditer(pattern, rule_text or "", re.IGNORECASE | re.DOTALL):
-            captured = match.group(1)
-            for phrase in re.split(r"[,;]|\band\b|\bor\b", captured, flags=re.IGNORECASE):
+            phrases = re.split(
+                r"[,;]|\band\b|\bor\b",
+                match.group(1),
+                flags=re.IGNORECASE,
+            )
+            for phrase in phrases:
                 terms = _tokenize_evidence(phrase)
-                if terms:
+                if len(terms) < 2:
+                    continue
+                key = tuple(sorted(terms))
+                if key not in seen:
                     phrases.append(terms)
-
-    unique = []
-    seen = set()
-    for phrase in phrases:
-        key = tuple(sorted(phrase))
-        if key not in seen:
-            unique.append(phrase)
-            seen.add(key)
-    return unique
+                    seen.add(key)
+    return phrases
 
 
 def _evidence_violates_exclusions(metric: Dict[str, Any], evidence: str) -> bool:
     evidence_terms = _tokenize_evidence(evidence)
-
-    for phrase_terms in _excluded_phrases(
-        str(metric.get("additional_rules") or "")
-    ):
-        matched = phrase_terms & evidence_terms
-        if len(phrase_terms) == 1 and len(matched) == 1:
+    for excluded_terms in _extract_excluded_phrases(_get_metric_rules(metric)):
+        overlap = len(excluded_terms & evidence_terms) / len(excluded_terms)
+        if overlap >= 0.80:
             return True
-        if len(phrase_terms) > 1 and len(matched) / len(phrase_terms) >= 0.5:
-            return True
-
     return False
 
 
-def _declared_sign(metric: Dict[str, Any]) -> Optional[int]:
-    rules = str(metric.get("additional_rules") or "")
-    negative_patterns = (
-        r"\b(?:record|present|show|return|normalize)\b[^.;]{0,100}\bas\s+negative\b",
-        r"\b(?:expense|expenses|cost|costs|loss|losses|payment|payments)\s+(?:must|should)\s+be\s+negative\b",
+def get_template_sign_convention(
+    metric: Dict[str, Any], general_rules: str = ""
+) -> Optional[int]:
+    """Resolve sign from explicit template metadata and generic accounting language."""
+    structured = _normalize_text(
+        metric.get("sign_convention") or metric.get("sign") or ""
     )
-    positive_patterns = (
+    metric_rules = _get_metric_rules(metric)
+
+    if structured in {"negative", "expense", "-1", "-"}:
+        return -1
+    if structured in {"positive", "income", "1", "+"}:
+        return 1
+
+    explicit_rules = " ".join((structured, metric_rules))
+    if re.search(
+        r"\b(?:record|present|show|return|normalize)\b[^.;]{0,100}\bas\s+negative\b",
+        explicit_rules,
+        re.IGNORECASE,
+    ):
+        return -1
+    if re.search(
         r"\b(?:record|present|show|return|normalize)\b[^.;]{0,100}\bas\s+positive\b",
-        r"\b(?:income|revenue|gain|gains|receipt|receipts)\s+(?:must|should)\s+be\s+positive\b",
+        explicit_rules,
+        re.IGNORECASE,
+    ):
+        return 1
+    if re.search(
+        r"\bpreserve\s+(?:the\s+)?source\s+sign\b",
+        metric_rules,
+        re.IGNORECASE,
+    ):
+        return None
+
+    variable_text = _normalize_text(metric.get("variable"))
+    negative_terms = re.compile(
+        r"\b(expense|expenses|cost|costs|loss|losses|paid|payment|payments|tax)\b"
+    )
+    positive_terms = re.compile(
+        r"\b(revenue|sales|gain|gains|received|headcount|employees|"
+        r"employee count|income)\b"
     )
 
-    if any(re.search(pattern, rules, re.IGNORECASE) for pattern in negative_patterns):
+    if negative_terms.search(variable_text):
         return -1
-    if any(re.search(pattern, rules, re.IGNORECASE) for pattern in positive_patterns):
+    if positive_terms.search(variable_text):
         return 1
+
+    description_text = _normalize_text(metric.get("description"))
+    if negative_terms.search(description_text):
+        return -1
+    if positive_terms.search(description_text):
+        return 1
+
+    # General worksheet rules define the accounting sign policy; the metric wording
+    # determines which side of that policy applies.
+    general_text = _normalize_text(general_rules)
+    if re.search(r"\bcosts?, expenses?, .*?losses? .*?negative\b", general_text):
+        if negative_terms.search(variable_text + " " + description_text):
+            return -1
+    if re.search(r"\brevenue, gains, .*?positive\b", general_text):
+        if positive_terms.search(variable_text + " " + description_text):
+            return 1
     return None
 
 
-def _source_signature(source_fields: List[str]) -> str:
-    return " | ".join(sorted(_normalize_text(field) for field in source_fields))
+def apply_template_sign_conventions(
+    answer: Any,
+    metric: Dict[str, Any],
+    general_rules: str = "",
+) -> Tuple[str, Optional[str]]:
+    value = _signed_number(answer)
+    if value is None or value == 0:
+        return str(answer), None
+    sign = get_template_sign_convention(metric, general_rules)
+    if sign is None:
+        return str(answer), None
+    adjusted = abs(value) * sign
+    if math.isclose(adjusted, value, rel_tol=1e-9, abs_tol=1e-9):
+        return str(answer), None
+    return _format_signed(adjusted), "Sign normalized using template sign convention."
+
+
+def _amount_is_supported(answer: Any, source_fields: List[str]) -> bool:
+    answer_value = _signed_number(answer)
+    if answer_value is None or not source_fields:
+        return False
+    source_values = [
+        number for field in source_fields
+        for number in _numeric_values(field)
+    ]
+    return any(
+        math.isclose(abs(answer_value), abs(source_value), rel_tol=1e-6, abs_tol=0.5)
+        for source_value in source_values
+    )
+
+
+def _page_supports_year(
+    page_number: int, year: Any, retrieved_docs: List[Document]
+) -> bool:
+    page_texts = [
+        doc.page_content or ""
+        for doc in retrieved_docs
+        if _safe_int((doc.metadata or {}).get("page_number")) == page_number
+    ]
+    if not page_texts:
+        return False
+    page_years = set(_YEAR_RE.findall("\n".join(page_texts)))
+    return not page_years or str(year) in page_years
+
+
+def _source_signature(source_field: str) -> str:
+    return _normalize_text(source_field)
+
+
+def apply_template_validation_rules(
+    *,
+    metric: Dict[str, Any],
+    answer: Any,
+    source_fields: List[str],
+    source_heading: str,
+    source_text: str,
+    page_number: int,
+    year: Any,
+    retrieved_docs: List[Document],
+    confidence: float,
+    minimum_confidence: float,
+    minimum_na_confidence: float,
+    used_sources: Dict[Tuple[Any, str], Dict[str, str]],
+) -> Tuple[bool, str, Optional[str]]:
+    """Validate source evidence against metric definitions and Additional Rules."""
+    is_na = str(answer or "").upper() in {"N/A", "NA", "NONE", "NULL", ""}
+    required_confidence = minimum_na_confidence if is_na else minimum_confidence
+    if confidence < required_confidence:
+        return False, "confidence below configured threshold", None
+
+    if page_number < 0 or not _page_supports_year(page_number, year, retrieved_docs):
+        return (
+            False,
+            "source page is missing, unretrieved, or inconsistent "
+            "with the requested year",
+            None,
+        )
+
+    evidence = " ".join(source_fields + [source_heading, source_text]).strip()
+    relevance_parts = source_fields + [source_heading]
+    if not source_fields:
+        relevance_parts.append(source_text)
+    relevance_evidence = " ".join(relevance_parts)
+    exclusion_evidence = (
+        " ".join(source_fields + [source_heading])
+        if source_fields else source_text
+    )
+    if not evidence:
+        return False, "source evidence is empty", None
+
+    relevance = _evidence_relevance_score(metric, relevance_evidence)
+    relevance_threshold = _safe_float(metric.get("minimum_evidence_relevance"), 0.08)
+    if relevance < relevance_threshold:
+        return False, f"source relevance score too low ({relevance:.3f})", None
+
+    if _evidence_violates_exclusions(metric, exclusion_evidence):
+        return False, "source line matches an exclusion in Additional Rules", None
+
+    formula_note = None
+    if not is_na:
+        if not _amount_is_supported(answer, source_fields):
+            return False, "answer amount is not present in source_fields", None
+        answer, formula_note = apply_template_sign_conventions(
+            answer,
+            metric,
+            str(metric.get("general_rules") or ""),
+        )
+    elif not (source_fields or source_text):
+        return False, "N/A result has no supporting absence evidence", None
+
+    worksheet = str(metric.get("worksheet") or "")
+    source_key = (year, _normalize_name(worksheet))
+    assigned_sources = used_sources.setdefault(source_key, {})
+    signatures = [
+        _source_signature(field)
+        for field in source_fields
+        if _source_signature(field)
+    ]
+    for signature in signatures:
+        existing_metric = assigned_sources.get(signature)
+        if (
+            existing_metric
+            and existing_metric != _normalize_name(metric.get("variable"))
+        ):
+            return False, f"source line already assigned to {existing_metric}", None
+
+    return True, str(answer), formula_note
 
 
 def _apply_match(
@@ -893,13 +1082,13 @@ def _apply_match(
     retrieved_docs: List[Document],
     source_link: str,
     used_sources: Dict[Tuple[Any, str], Dict[str, str]],
-    min_confidence: float,
-    min_na_confidence: float,
+    minimum_confidence: float,
+    minimum_na_confidence: float,
+    general_rules: str,
 ) -> bool:
     variable = _normalize_name(metric.get("variable"))
     worksheet = _normalize_name(metric.get("worksheet"))
     year = _resolve_year(getattr(match, "year", None), years)
-
     if year not in answers_by_year:
         return False
     if _normalize_name(getattr(match, "variable", None)) != variable:
@@ -907,63 +1096,33 @@ def _apply_match(
     if _normalize_name(getattr(match, "worksheet", None)) != worksheet:
         return False
 
-    raw_answer = normalize_answer_sign(
-        str(getattr(match, "answer", "") or "").strip()
-    )
-    is_na = str(raw_answer).upper() in {"N/A", "NA", "", "NONE", "NULL"}
+    raw_answer = normalize_answer_sign(str(getattr(match, "answer", "") or "").strip())
     source_fields = _format_source_fields(getattr(match, "source_fields", None))
     source_text = str(getattr(match, "source_text", None) or "").strip()
     source_heading = str(getattr(match, "source_heading", None) or "").strip()
     page_number = _safe_int(getattr(match, "page_number", -1))
     confidence = _safe_float(getattr(match, "confidence", 0.0))
 
-    retrieved_pages = {
-        _safe_int((doc.metadata or {}).get("page_number"))
-        for doc in retrieved_docs
-    }
-    if page_number < 0 or page_number not in retrieved_pages:
-        return False
-
-    evidence = " ".join(source_fields + [source_heading, source_text]).strip()
-    mapping_evidence = " ".join(
-        source_fields + [source_heading] + ([source_text] if not source_fields else [])
-    ).strip()
-    if not evidence:
-        return False
-
-    required_confidence = min_na_confidence if is_na else min_confidence
-    if confidence < required_confidence:
-        return False
-
-    if _evidence_violates_exclusions(metric, evidence):
-        return False
-
-    relevance = _evidence_relevance_score(metric, mapping_evidence)
-    if relevance < 0.06:
-        return False
-
-    if not is_na and not _amount_is_supported(raw_answer, source_fields, source_text):
-        return False
-
-    if is_na and not (source_text or source_fields):
-        return False
-
-    sign = _declared_sign(metric)
-    formula_note = None
-    if not is_na and sign is not None:
-        value = _signed_number(raw_answer)
-        if value is not None and value != 0 and (1 if value > 0 else -1) != sign:
-            raw_answer = _format_signed(abs(value) * sign)
-            formula_note = "Sign normalized according to the metric's Additional Rules."
-
-    signature = _source_signature(source_fields)
-    source_key = (year, worksheet)
-    worksheet_sources = used_sources.setdefault(source_key, {})
-    previous_metric = worksheet_sources.get(signature) if signature else None
-    if previous_metric and previous_metric != variable:
-        logger.warning(
-            "Rejected duplicate source evidence for %s (%s); already assigned to %s",
-            metric.get("variable"), year, previous_metric,
+    metric_for_validation = dict(metric)
+    metric_for_validation["general_rules"] = general_rules
+    accepted, value_or_reason, formula_note = apply_template_validation_rules(
+        metric=metric_for_validation,
+        answer=raw_answer,
+        source_fields=source_fields,
+        source_heading=source_heading,
+        source_text=source_text,
+        page_number=page_number,
+        year=year,
+        retrieved_docs=retrieved_docs,
+        confidence=confidence,
+        minimum_confidence=minimum_confidence,
+        minimum_na_confidence=minimum_na_confidence,
+        used_sources=used_sources,
+    )
+    if not accepted:
+        logger.info(
+            "Rejected %s (%s): %s",
+            metric.get("variable"), year, value_or_reason,
         )
         return False
 
@@ -979,19 +1138,16 @@ def _apply_match(
     if target is None:
         return False
 
-    if signature:
-        worksheet_sources[signature] = variable
+    source_key = (year, worksheet)
+    assigned_sources = used_sources.setdefault(source_key, {})
+    for field in source_fields:
+        signature = _source_signature(field)
+        if signature:
+            assigned_sources[signature] = variable
 
-    chunks = [
-        {
-            "page_number": _safe_int((doc.metadata or {}).get("page_number")),
-            "content": doc.page_content,
-        }
-        for doc in retrieved_docs
-    ]
     target.update(
         {
-            "answer": "N/A" if is_na else str(raw_answer),
+            "answer": value_or_reason,
             "confidence": confidence,
             "page_number": page_number,
             "source_fields": source_fields,
@@ -1000,19 +1156,42 @@ def _apply_match(
             "source_link": _safe_hyperlink(page_number, source_link),
             "formula": formula_note or metric.get("formula"),
             "rag_extracted": "Yes",
-            "retrieved_chunks": chunks,
+            "retrieved_chunks": [
+                {
+                    "page_number": _safe_int((doc.metadata or {}).get("page_number")),
+                    "content": doc.page_content,
+                }
+                for doc in retrieved_docs
+            ],
         }
     )
     return True
 
 
 def _is_calculated_metric(metric: Dict[str, Any]) -> bool:
-    rules = str(metric.get("additional_rules") or "")
-    return bool(_CALCULATED_RULE_RE.search(rules))
+    explicit_flag = metric.get("is_calculated")
+    if isinstance(explicit_flag, bool):
+        return explicit_flag
+
+    calculation_type = _normalize_name(metric.get("calculation_type"))
+    if calculation_type in {"calculated", "subtotal", "formula", "calculation"}:
+        return True
+
+    if _CALCULATED_RULE_RE.search(_get_metric_rules(metric)):
+        return True
+
+    formula = str(
+        metric.get("formula") or metric.get("calculation_formula") or ""
+    ).strip()
+    return formula not in {"", "-", "None", "null", "N/A"}
 
 
 def _formula_expression(metric: Dict[str, Any]) -> Optional[str]:
-    rules = str(metric.get("additional_rules") or "")
+    structured_formula = str(metric.get("calculation_formula") or "").strip()
+    if structured_formula:
+        return structured_formula.lstrip("=").strip()
+
+    rules = _get_metric_rules(metric)
     match = _FORMULA_RULE_RE.search(rules)
     if match:
         expression = match.group(1).strip().rstrip(". ")
@@ -1023,6 +1202,16 @@ def _formula_expression(metric: Dict[str, Any]) -> Optional[str]:
     if formula and formula not in {"-", "None", "null"}:
         return formula.lstrip("=").strip()
     return None
+
+
+def identify_calculated_metrics(
+    metrics: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Split calculation-only rows from extraction rows using template rules."""
+    calculated, extractable = [], []
+    for metric in metrics:
+        (calculated if _is_calculated_metric(metric) else extractable).append(metric)
+    return calculated, extractable
 
 
 def _parse_template_formula(
@@ -1043,7 +1232,6 @@ def _parse_template_formula(
         key=len,
         reverse=True,
     )
-
     for index, name in enumerate(metric_names):
         alias = f"component_{index}"
         pattern = re.compile(
@@ -1077,7 +1265,6 @@ def _parse_template_formula(
             return None
         if isinstance(node, ast.Constant) and not isinstance(node.value, (int, float)):
             return None
-
     return tree, aliases
 
 
@@ -1108,12 +1295,16 @@ def _eval_template_formula(node: ast.AST, values: Dict[str, float]) -> float:
 
 
 def _verified_na_can_be_zero(metric: Dict[str, Any]) -> bool:
-    rules = str(metric.get("additional_rules") or "")
+    rules = _get_metric_rules(metric)
     patterns = (
-        r"verified(?:\s+as)?\s+N/?A.{0,180}\bzero\b",
-        r"\bzero\b.{0,180}verified(?:\s+as)?\s+N/?A",
+        r"verified\s+N/?A\s+(?:optional\s+)?components?\s+may\s+contribute\s+zero",
+        r"verified\s+N/?A.{0,120}\bzero\b",
+        r"treat\s+a\s+component\s+as\s+zero\s+only\s+when.{0,160}verified\s+as\s+N/?A",
     )
-    return any(re.search(pattern, rules, re.IGNORECASE | re.DOTALL) for pattern in patterns)
+    return any(
+        re.search(pattern, rules, re.IGNORECASE | re.DOTALL)
+        for pattern in patterns
+    )
 
 
 def _build_formula_specs(
@@ -1123,40 +1314,36 @@ def _build_formula_specs(
     for metric in worksheet_metrics:
         if not _is_calculated_metric(metric):
             continue
-
         expression = _formula_expression(metric)
         if not expression:
             continue
-
         parsed = _parse_template_formula(expression, worksheet_metrics)
-        if parsed:
-            tree, aliases = parsed
-            specs[_normalize_name(metric.get("variable"))] = {
-                "expression": expression,
-                "tree": tree,
-                "aliases": aliases,
-                "variable": metric.get("variable"),
-                "allow_verified_na_zero": _verified_na_can_be_zero(metric),
-            }
-
+        if not parsed:
+            continue
+        tree, aliases = parsed
+        specs[_normalize_name(metric.get("variable"))] = {
+            "expression": expression,
+            "tree": tree,
+            "aliases": aliases,
+            "variable": metric.get("variable"),
+            "allow_verified_na_zero": _verified_na_can_be_zero(metric),
+        }
     return specs
 
 
-def _calculate_template_metrics(
+def calculate_template_metrics(
     answers_by_year: Dict[Any, List[Dict[str, Any]]],
     metrics: List[Dict[str, Any]],
     errors: List[str],
 ) -> None:
+    """Calculate rows from template Additional Rules or Formula fields."""
     metrics_by_worksheet: Dict[str, List[Dict[str, Any]]] = {}
     for metric in metrics:
-        key = _normalize_name(metric.get("worksheet"))
-        metrics_by_worksheet.setdefault(key, []).append(metric)
+        worksheet_key = _normalize_name(metric.get("worksheet"))
+        metrics_by_worksheet.setdefault(worksheet_key, []).append(metric)
 
-    for worksheet, worksheet_metrics in metrics_by_worksheet.items():
-        calculated_metrics = [
-            metric for metric in worksheet_metrics
-            if _is_calculated_metric(metric)
-        ]
+    for worksheet_key, worksheet_metrics in metrics_by_worksheet.items():
+        calculated_metrics, _ = identify_calculated_metrics(worksheet_metrics)
         specs = _build_formula_specs(worksheet_metrics)
         metric_by_name = {
             _normalize_name(metric.get("variable")): metric
@@ -1164,10 +1351,11 @@ def _calculate_template_metrics(
         }
 
         for metric in calculated_metrics:
-            key = _normalize_name(metric.get("variable"))
-            if key not in specs:
+            metric_key = _normalize_name(metric.get("variable"))
+            if metric_key not in specs:
                 errors.append(
-                    f"{metric.get('variable')}: calculation is declared in Additional Rules, "
+                    f"{metric.get('variable')}: calculation is declared in "
+                    "Additional Rules, "
                     "but its formula could not be parsed."
                 )
 
@@ -1175,13 +1363,12 @@ def _calculate_template_metrics(
             by_name = {
                 _normalize_name(item.get("variable")): item
                 for item in items
-                if _normalize_name(item.get("worksheet")) == worksheet
+                if _normalize_name(item.get("worksheet")) == worksheet_key
             }
             pending = set(specs)
 
             while pending:
                 progressed = False
-
                 for target_key in tuple(pending):
                     spec = specs[target_key]
                     component_values: Dict[str, float] = {}
@@ -1190,17 +1377,17 @@ def _calculate_template_metrics(
 
                     for alias, component_key in spec["aliases"].items():
                         component = by_name.get(component_key)
+                        component_label = metric_by_name.get(
+                            component_key, {}
+                        ).get("variable", component_key)
                         if component is None:
-                            unresolved.append(
-                                metric_by_name.get(component_key, {}).get("variable", component_key)
-                            )
+                            unresolved.append(component_label)
                             continue
 
                         answer = component.get("answer")
                         is_na = str(answer or "").upper() in {
                             "N/A", "NA", "NONE", "NULL", ""
                         }
-
                         if is_na:
                             if (
                                 component.get("rag_extracted") == "Yes"
@@ -1208,23 +1395,19 @@ def _calculate_template_metrics(
                             ):
                                 component_values[alias] = 0.0
                                 component_notes.append(
-                                    f"{metric_by_name.get(component_key, {}).get('variable', component_key)}=verified N/A (0)"
+                                    f"{component_label}=verified N/A (0)"
                                 )
                             else:
-                                unresolved.append(
-                                    metric_by_name.get(component_key, {}).get("variable", component_key)
-                                )
+                                unresolved.append(component_label)
                             continue
 
                         number = _signed_number(answer)
                         if number is None:
-                            unresolved.append(
-                                metric_by_name.get(component_key, {}).get("variable", component_key)
-                            )
+                            unresolved.append(component_label)
                         else:
                             component_values[alias] = number
                             component_notes.append(
-                                f"{metric_by_name.get(component_key, {}).get('variable', component_key)}={_format_signed(number)}"
+                                f"{component_label}={_format_signed(number)}"
                             )
 
                     target = by_name.get(target_key)
@@ -1246,29 +1429,25 @@ def _calculate_template_metrics(
                         continue
 
                     answer = _format_signed(result)
-                    calculation_evidence = (
-                        f"{spec['variable']}: "
-                        + " + ".join(component_notes)
-                        + f" = {answer}"
-                    )
                     target.update(
                         {
                             "answer": answer,
                             "confidence": 1.0,
                             "page_number": -1,
                             "source_fields": [],
-                            "source_heading": "Calculated from template instructions",
-                            "source_text": calculation_evidence,
+                            "source_heading": "Calculated from template formula",
+                            "source_text": " | ".join(component_notes),
                             "source_link": "N/A",
                             "formula": f"{spec['expression']} = {answer}",
                             "rag_extracted": "Yes",
-                            "retrieved_chunks": [],
+                            "calculation_status": "Calculated",
                         }
                     )
                     pending.remove(target_key)
                     progressed = True
                     errors.append(
-                        f"{spec['variable']} ({year}) calculated from template formula: {answer}"
+                        f"{spec['variable']} ({year}) calculated "
+                        f"from template: {answer}"
                     )
 
                 if not progressed:
@@ -1277,64 +1456,109 @@ def _calculate_template_metrics(
             for target_key in pending:
                 target = by_name.get(target_key)
                 spec = specs[target_key]
-                missing = []
+                unresolved_names = []
                 for component_key in spec["aliases"].values():
                     component = by_name.get(component_key)
-                    answer = str((component or {}).get("answer") or "").upper()
                     if component is None or (
-                        answer in {"N/A", "NA", "NONE", "NULL", ""}
+                        str(component.get("answer") or "").upper()
+                        in {"N/A", "NA", "NONE", "NULL", ""}
                         and component.get("rag_extracted") != "Yes"
                     ):
-                        missing.append(
-                            metric_by_name.get(component_key, {}).get("variable", component_key)
+                        unresolved_names.append(
+                            metric_by_name.get(component_key, {}).get(
+                                "variable", component_key
+                            )
                         )
-
                 if target is not None:
                     target.update(
                         {
                             "answer": "N/A",
                             "confidence": 0.0,
                             "rag_extracted": "No",
+                            "calculation_status": "Incomplete",
                             "formula": (
                                 "INCOMPLETE: unresolved components: "
-                                + ", ".join(map(str, missing))
+                                + ", ".join(map(str, unresolved_names))
                             ),
                         }
                     )
                     errors.append(
-                        f"{spec['variable']} ({year}) incomplete; unresolved: "
-                        + ", ".join(map(str, missing))
+                        f"{spec['variable']} ({year}) not calculated; "
+                        f"unresolved: {', '.join(map(str, unresolved_names))}"
                     )
 
 
-def _prompt_rules_for_metric(
-    metric: Dict[str, Any],
-    template_data: List[Dict[str, Any]],
-) -> List[Dict[str, Any]]:
-    worksheet = _normalize_name(metric.get("worksheet"))
-    variable = _normalize_name(metric.get("variable"))
-    return [
-        item for item in template_data
-        if _normalize_name(item.get("worksheet")) == worksheet
-        and (
-            item.get("rule_type") == "general"
-            or (
-                item.get("rule_type") != "general"
-                and _normalize_name(item.get("variable")) == variable
+def apply_template_reconciliation_rules(
+    answers_by_year: Dict[Any, List[Dict[str, Any]]],
+    metrics: List[Dict[str, Any]],
+    errors: List[str],
+) -> None:
+    """Apply optional explicit reconciliation formulas declared by the template.
+
+    A row must contain 'Reconciliation Formula:' in Additional Rules. No metric names
+    or pairwise reconciliation cases are maintained in Python.
+    """
+    reconciliation_pattern = re.compile(
+        r"\breconciliation\s+formula\s*:\s*(.+?)"
+        r"(?=\.\s+(?:Use|Treat|Do|Exclude|Verified|Retain|If|When)\b|$)",
+        re.IGNORECASE | re.DOTALL,
+    )
+    for metric in metrics:
+        match = reconciliation_pattern.search(_get_metric_rules(metric))
+        if not match:
+            continue
+        expression = match.group(1).strip().rstrip(". ")
+        parsed = _parse_template_formula(expression, metrics)
+        if not parsed:
+            errors.append(
+                f"{metric.get('variable')}: reconciliation formula could not be parsed."
             )
-        )
-    ]
+            continue
+        tree, aliases = parsed
+        target_key = _normalize_name(metric.get("variable"))
+        for year, items in answers_by_year.items():
+            by_name = {
+                _normalize_name(item.get("variable")): item
+                for item in items
+                if (
+                    _normalize_name(item.get("worksheet"))
+                    == _normalize_name(metric.get("worksheet"))
+                )
+            }
+            values, unresolved = {}, []
+            for alias, component_key in aliases.items():
+                component = by_name.get(component_key)
+                number = _signed_number(component.get("answer")) if component else None
+                if number is None:
+                    unresolved.append(component_key)
+                else:
+                    values[alias] = number
+            target = by_name.get(target_key)
+            if target is None or unresolved:
+                continue
+            try:
+                result = _eval_template_formula(tree, values)
+            except (KeyError, ValueError, ZeroDivisionError) as exc:
+                errors.append(
+                    f"{metric.get('variable')} ({year}) reconciliation failed: {exc}"
+                )
+                continue
+            target["answer"] = _format_signed(result)
+            target["formula"] = (
+                f"Reconciliation: {expression} = {_format_signed(result)}"
+            )
+            errors.append(
+                f"{metric.get('variable')} ({year}) reconciled "
+                "from template instructions."
+            )
 
 
 def _build_deterministic_llm(settings: Any):
-    llm = create_llm(
-        azure_deployment=settings.rag_llm_model,
-        top_p=1.0,
-    )
+    base_llm = create_llm(azure_deployment=settings.rag_llm_model, top_p=1.0)
     try:
-        return llm.bind(temperature=0.0, seed=42)
+        return base_llm.bind(temperature=0.0, seed=42)
     except Exception:
-        return llm.bind(temperature=0.0)
+        return base_llm.bind(temperature=0.0)
 
 
 def _extract_metric_pass(
@@ -1342,7 +1566,9 @@ def _extract_metric_pass(
     metrics: List[Dict[str, Any]],
     years: List[Any],
     answers_by_year: Dict[Any, List[Dict[str, Any]]],
+    used_sources: Dict[Tuple[Any, str], Dict[str, str]],
     vectorstore: Chroma,
+    primary_docs: List[Document],
     structured_llm: Any,
     settings: Any,
     source_link: str,
@@ -1350,135 +1576,114 @@ def _extract_metric_pass(
     retrieve_k: int,
     rerank_top_n: int,
     errors: List[str],
-    used_sources: Dict[Tuple[Any, str], Dict[str, str]],
 ) -> None:
     retriever = vectorstore.as_retriever(search_kwargs={"k": retrieve_k})
-    rerank_enabled = getattr(settings, "rag_rerank_enabled", True)
+    do_rerank = getattr(settings, "rag_rerank_enabled", True)
     rerank_model = settings.rag_rerank_model
     weights = (
-        _safe_float(getattr(settings, "rag_rerank_w_semantic", 0.45), 0.45),
-        _safe_float(getattr(settings, "rag_rerank_w_table", 0.25), 0.25),
-        _safe_float(getattr(settings, "rag_rerank_w_label", 0.20), 0.20),
-        _safe_float(getattr(settings, "rag_rerank_w_section", 0.10), 0.10),
+        float(getattr(settings, "rag_rerank_w_semantic", 0.45)),
+        float(getattr(settings, "rag_rerank_w_table", 0.25)),
+        float(getattr(settings, "rag_rerank_w_label", 0.20)),
+        float(getattr(settings, "rag_rerank_w_section", 0.10)),
     )
-    min_confidence = _safe_float(
-        getattr(settings, "rag_min_extraction_confidence", 0.55), 0.55
-    )
-    min_na_confidence = _safe_float(
-        getattr(settings, "rag_verified_na_min_confidence", 0.70), 0.70
-    )
-    minimum_context_confidence = _safe_float(
-        getattr(settings, "rag_context_min_confidence", 0.85), 0.85
-    )
+    min_confidence = float(getattr(settings, "rag_context_min_confidence", 0.85))
+    min_na_confidence = float(getattr(settings, "rag_na_min_confidence", 0.85))
 
     for metric in metrics:
         variable = metric.get("variable")
-        worksheet = metric.get("worksheet") or ""
-        query = _build_retrieval_query(metric)
+        worksheet = str(metric.get("worksheet") or "")
+        query = build_metric_retrieval_query(metric)
+        prompt_data = _prompt_rules_for_metric(metric, template_data)
+        general_rules = "\n".join(
+            str(item.get("additional_rules") or "")
+            for item in prompt_data
+            if item.get("rule_type") == "general"
+        )
+        metric_for_prompt = dict(metric)
+        if metric.get("remarks"):
+            metric_for_prompt["description"] = " | ".join(
+                value
+                for value in (
+                    str(metric.get("description") or ""),
+                    str(metric.get("remarks") or ""),
+                )
+                if value
+            )
+        metric_prompt = get_user_prompt([{
+            "worksheet": worksheet,
+            "variable": variable,
+            "description": metric_for_prompt.get("description"),
+            "formula": None,
+        }])
 
         try:
-            docs = retriever.invoke(query)
-            if rerank_enabled:
-                docs = rerank_financial_chunks(
-                    docs,
+            retrieved_docs = retriever.invoke(query)
+            if do_rerank:
+                context_docs = identify_relevant_statement_documents(
+                    retrieved_docs,
+                    primary_docs,
                     query,
-                    metric=metric,
-                    model_name=rerank_model,
-                    top_n=rerank_top_n,
-                    w_semantic=weights[0],
-                    w_table=weights[1],
-                    w_label=weights[2],
-                    w_primary=weights[3],
+                    metric,
+                    rerank_model,
+                    rerank_top_n,
+                    weights,
+                    use_cross_encoder=do_rerank,
                 )
             else:
-                docs = [
-                    doc for doc in docs
-                    if not _is_company_statement_text(doc.page_content or "")
-                ][:rerank_top_n]
-
-            if not docs:
-                errors.append(
-                    f"{variable}: retrieval returned no eligible evidence chunks."
+                context_docs = identify_relevant_statement_documents(
+                    retrieved_docs,
+                    primary_docs,
+                    query,
+                    metric,
+                    rerank_model,
+                    rerank_top_n,
+                    (0.0, 0.45, 0.45, 0.10),
+                    use_cross_encoder=False,
                 )
+
+            if not context_docs:
+                errors.append(f"{variable}: no relevant report context retrieved.")
                 continue
 
             context = "\n\n".join(
-                f"[Page {doc.metadata.get('page_number', '?')}]\n{doc.page_content}"
-                for doc in docs
+                f"[Page {_safe_int((doc.metadata or {}).get('page_number'), '?')}]\n"
+                f"{doc.page_content}"
+                for doc in context_docs
             )
             already_extracted = _format_already_extracted(
                 answers_by_year,
                 worksheet,
-                minimum_context_confidence,
-            )
-
-            description_parts = [
-                str(metric.get("description") or "").strip(),
-                (
-                    f"Remarks: {metric.get('remarks')}"
-                    if metric.get("remarks") else ""
-                ),
-            ]
-            description = "\n".join(part for part in description_parts if part)
-            metric_prompt = get_user_prompt([{
-                "worksheet": worksheet,
-                "variable": variable,
-                "description": description,
-                "formula": None,
-            }])
-            prompt_data = _prompt_rules_for_metric(metric, template_data)
-            task_instructions = (
-                "Extract only the requested metric for each requested fiscal year. "
-                "Do not return values for other metrics. Use only evidence in the retrieved context. "
-                "Every numeric answer must be supported by a source_fields entry containing the "
-                "printed line label and amount, and must identify a page shown in the context. "
-                "For N/A, provide the relevant page, source heading, and text explaining why the "
-                "metric is not separately disclosed or cannot be reliably identified. Do not mark "
-                "an unsupported guess as N/A verified. Preserve the source amount in source_fields."
+                min_confidence,
             )
             messages = [
                 SystemMessage(content=RAG_RECOVERY_SYSTEM_PROMPT),
                 HumanMessage(
-                    content=(
-                        task_instructions
-                        + "\n\n"
-                        + build_rag_recovery_user_prompt(
-                            user_prompt=metric_prompt,
-                            years=years,
-                            context=context,
-                            excel_data=prompt_data,
-                            worksheet=worksheet,
-                            already_extracted=already_extracted,
-                        )
+                    content=build_rag_recovery_user_prompt(
+                        user_prompt=metric_prompt,
+                        years=years,
+                        context=context,
+                        excel_data=prompt_data,
+                        worksheet=worksheet,
+                        already_extracted=already_extracted,
                     )
                 ),
             ]
-
             response: MultiYearExtractionResponse = structured_llm.invoke(messages)
             errors.extend(response.errors or [])
 
-            accepted = 0
             for match in response.answers or []:
-                if _apply_match(
+                _apply_match(
                     answers_by_year=answers_by_year,
                     metric=metric,
                     match=match,
                     years=years,
-                    retrieved_docs=docs,
+                    retrieved_docs=context_docs,
                     source_link=source_link,
                     used_sources=used_sources,
-                    min_confidence=min_confidence,
-                    min_na_confidence=min_na_confidence,
-                ):
-                    accepted += 1
-
-            if not accepted:
-                logger.info(
-                    "No evidence-validated result accepted for %s (%s)",
-                    variable,
-                    worksheet,
+                    minimum_confidence=min_confidence,
+                    minimum_na_confidence=min_na_confidence,
+                    general_rules=general_rules,
                 )
-
         except Exception as exc:
             errors.append(f"RAG recovery metric '{variable}' error: {exc}")
             logger.exception("RAG recovery failed for metric '%s'", variable)
@@ -1491,7 +1696,8 @@ def _metric_is_missing(
     variable = _normalize_name(metric.get("variable"))
     worksheet = _normalize_name(metric.get("worksheet"))
     matches = [
-        item for items in answers_by_year.values()
+        item
+        for items in answers_by_year.values()
         for item in items
         if _normalize_name(item.get("variable")) == variable
         and _normalize_name(item.get("worksheet")) == worksheet
@@ -1503,25 +1709,24 @@ def _metric_is_missing(
 
 
 def rag_recovery(state: FinancialGraphState) -> dict:
+    template_data = list(state.get("excel_data", []) or [])
     errors = list(state.get("errors", []) or [])
-    raw_template_data = state.get("excel_data", []) or []
 
-    if not isinstance(raw_template_data, list):
+    if not template_data:
         return {
             "original_answers": [],
             "answers": [],
             "answers_by_year": {},
             "years": [],
-            "errors": errors + ["RAG recovery stopped: excel_data must be a list."],
+            "errors": errors + ["RAG recovery skipped: no template metrics found."],
             "use_rag": False,
         }
 
-    template_data = list(raw_template_data)
     if TEST_WORKSHEET:
+        worksheet_key = _normalize_name(TEST_WORKSHEET)
         template_data = [
             item for item in template_data
-            if _normalize_name(item.get("worksheet"))
-            == _normalize_name(TEST_WORKSHEET)
+            if _normalize_name(item.get("worksheet")) == worksheet_key
         ]
 
     metrics = [
@@ -1531,6 +1736,21 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         not in {"table_name", "table_description"}
         and item.get("rule_type") != "general"
     ]
+    metrics.sort(
+        key=lambda item: (
+            _normalize_name(item.get("worksheet")),
+            _safe_int(item.get("row_id"), 0),
+            _normalize_name(item.get("variable")),
+        )
+    )
+
+    selected_pages = sorted(
+        state.get("selected_pages", []) or [],
+        key=lambda page: (_page_number(page), _page_text(page)),
+    )
+    selected_pages = _filter_consolidated_pages(selected_pages)
+
+    calculated_metrics, extraction_metrics = identify_calculated_metrics(metrics)
 
     if not metrics:
         return {
@@ -1538,15 +1758,11 @@ def rag_recovery(state: FinancialGraphState) -> dict:
             "answers": [],
             "answers_by_year": {},
             "years": [],
-            "errors": errors + ["RAG recovery skipped: no extractable template metrics found."],
+            "errors": errors + [
+                "RAG recovery skipped: no extractable template metrics found."
+            ],
             "use_rag": False,
         }
-
-    selected_pages = sorted(
-        state.get("selected_pages", []) or [],
-        key=lambda page: (_page_number(page), _page_text(page)),
-    )
-    selected_pages = _filter_consolidated_pages(selected_pages)
 
     if not selected_pages:
         empty = [_empty_answer(metric) for metric in metrics]
@@ -1564,22 +1780,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         year: [_empty_answer(metric) for metric in metrics]
         for year in years
     }
-
-    calculated_metrics = [metric for metric in metrics if _is_calculated_metric(metric)]
-    calculated_keys = {
-        (
-            _normalize_name(metric.get("worksheet")),
-            _normalize_name(metric.get("variable")),
-        )
-        for metric in calculated_metrics
-    }
-    to_extract = [
-        metric for metric in metrics
-        if (
-            _normalize_name(metric.get("worksheet")),
-            _normalize_name(metric.get("variable")),
-        ) not in calculated_keys
-    ]
+    used_sources: Dict[Tuple[Any, str], Dict[str, str]] = {}
 
     settings = get_settings()
     source_link = (
@@ -1598,24 +1799,13 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         _safe_int(getattr(settings, "rag_page_char_limit", 4000), 4000),
         chunk_size,
     )
-    rerank_top_n = max(
-        _safe_int(getattr(settings, "rag_rerank_top_n", 8), 8),
-        1,
-    )
+    rerank_top_n = max(_safe_int(getattr(settings, "rag_rerank_top_n", 8), 8), 1)
 
-    used_sources: Dict[Tuple[Any, str], Dict[str, str]] = {}
-
-    if to_extract:
+    if extraction_metrics:
         try:
             endpoint = os.environ.get("AZURE_OPENAI_ENDPOINT")
             if not endpoint:
                 raise EnvironmentError("AZURE_OPENAI_ENDPOINT is not configured")
-
-            primary_docs = _primary_statement_docs(selected_pages)
-            primary_page_numbers = {
-                _safe_int((doc.metadata or {}).get("page_number"))
-                for doc in primary_docs
-            }
             embedding_model = AzureOpenAIEmbeddings(
                 azure_deployment=settings.rag_embedding_model,
                 azure_endpoint=endpoint,
@@ -1624,6 +1814,11 @@ def rag_recovery(state: FinancialGraphState) -> dict:
                     settings.azure_openai_api_version,
                 ),
             )
+            primary_docs = identify_primary_statement_documents(selected_pages)
+            primary_page_numbers = {
+                _safe_int((doc.metadata or {}).get("page_number"))
+                for doc in primary_docs
+            }
             vectorstore = _build_inmemory_index(
                 selected_pages,
                 embedding_model,
@@ -1648,10 +1843,12 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         )
 
         _extract_metric_pass(
-            metrics=to_extract,
+            metrics=extraction_metrics,
             years=years,
             answers_by_year=answers_by_year,
+            used_sources=used_sources,
             vectorstore=vectorstore,
+            primary_docs=primary_docs,
             structured_llm=structured_llm,
             settings=settings,
             source_link=source_link,
@@ -1659,11 +1856,10 @@ def rag_recovery(state: FinancialGraphState) -> dict:
             retrieve_k=retrieve_k,
             rerank_top_n=rerank_top_n,
             errors=errors,
-            used_sources=used_sources,
         )
 
         missing_metrics = [
-            metric for metric in to_extract
+            metric for metric in extraction_metrics
             if _metric_is_missing(metric, answers_by_year)
         ]
         if missing_metrics:
@@ -1671,7 +1867,9 @@ def rag_recovery(state: FinancialGraphState) -> dict:
                 metrics=missing_metrics,
                 years=years,
                 answers_by_year=answers_by_year,
+                used_sources=used_sources,
                 vectorstore=vectorstore,
+                primary_docs=primary_docs,
                 structured_llm=structured_llm,
                 settings=settings,
                 source_link=source_link,
@@ -1679,14 +1877,10 @@ def rag_recovery(state: FinancialGraphState) -> dict:
                 retrieve_k=retrieve_k * 2,
                 rerank_top_n=rerank_top_n + 4,
                 errors=errors,
-                used_sources=used_sources,
             )
 
-    _calculate_template_metrics(
-        answers_by_year,
-        metrics,
-        errors,
-    )
+    apply_template_reconciliation_rules(answers_by_year, metrics, errors)
+    calculate_template_metrics(answers_by_year, metrics, errors)
 
     latest_year = years[0] if years else None
     answers = answers_by_year.get(latest_year, [])
@@ -1697,8 +1891,8 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         "answers_by_year": answers_by_year,
         "years": [year for year in years if year is not None],
         "errors": errors,
-        "use_rag": bool(to_extract),
-        "rag_collection_name": "in-memory-chroma" if to_extract else None,
+        "use_rag": bool(extraction_metrics),
+        "rag_collection_name": "in-memory-chroma" if extraction_metrics else None,
     }
 
 ```
