@@ -153,10 +153,10 @@ def get_user_prompt(metrics: list) -> str:
 
 ### READ_CREDITLENS_TEMPLATE
 ```python
+
 """
-Read Credit lens template that is saved in an excel file.
-Each excel worksheet contains a table containing metric and definition as per RaboDet template guide.
-This function reads these tables.
+Read CreditLens template saved in an Excel file.
+Each worksheet contains metrics, definitions, and Additional Rules.
 """
 
 import pandas as pd
@@ -164,47 +164,72 @@ import pandas as pd
 from graph.graph_state import FinancialGraphState
 from template.excel_reader import read_xlsx
 
-def read_creditlens_template(state: FinancialGraphState) -> dict:
-    """
-    Read Credit lens template that is saved in an excel file.
-    Each excel worksheet contains a table containing metric and definition as per RaboDet template guide. 
-    return read_xlsx(state["excel_path"])
-    """
 
+def read_creditlens_template(state: FinancialGraphState) -> dict:
+    """Read metrics and Additional Rules from the CreditLens template."""
     excel_path = state["excel_path"]
     creditlens_metrics = []
 
-    try:        
+    try:
         creditlens_dfs = read_xlsx(excel_path)
 
         for worksheet_name, pd_df in creditlens_dfs.items():
-            # pd_df = pd_df.where(pd_df.notnull(pd_df), None)
-
             for _, row in pd_df.iterrows():
-                row_id = row["No"]
-                variable = row["Variable"]
-                description = row["Description"]
-                formula = row["Formula"]
-                remarks = row["Remarks"]
-                # priority = row["Priority"]
+                variable = row.get("Variable")
+                additional_rules = row.get("Additional Rules")
 
-                if variable and variable not in ["table_name", "table_description"]:
-                    creditlens_metrics.append(
-                        {
+                if pd.isna(variable):
+                    variable = None
+
+                if pd.isna(additional_rules):
+                    additional_rules = None
+
+                if variable == "table_description":
+                    if additional_rules:
+                        creditlens_metrics.append({
                             "worksheet": worksheet_name,
-                            "row_id" : row_id,
+                            "row_id": row.get("No"),
                             "variable": variable,
-                            "description": description if pd.notna(description) else None,
-                            "formula": formula if pd.notna(formula) else None,
-                            # "priority": priority if pd.notna(priority) else "Medium",
-                            "remarks": remarks if pd.notna(remarks) else None
-                        }
-                    )
-            
-        return {"excel_data": creditlens_metrics, "errors": []}
+                            "additional_rules": additional_rules,
+                            "rule_type": "general",
+                        })
+                    continue
+
+                if not variable or variable == "table_name":
+                    continue
+
+                creditlens_metrics.append({
+                    "worksheet": worksheet_name,
+                    "row_id": row.get("No"),
+                    "variable": variable,
+                    "description": (
+                        row.get("Description")
+                        if pd.notna(row.get("Description"))
+                        else None
+                    ),
+                    "formula": (
+                        row.get("Formula")
+                        if pd.notna(row.get("Formula"))
+                        else None
+                    ),
+                    "remarks": (
+                        row.get("Remarks")
+                        if pd.notna(row.get("Remarks"))
+                        else None
+                    ),
+                    "additional_rules": additional_rules,
+                })
+
+        return {
+            "excel_data": creditlens_metrics,
+            "errors": [],
+        }
 
     except Exception as e:
-        return {"excel_data": {}, "errors": [f"Excel read error: {str(e)}"]}
+        return {
+            "excel_data": {},
+            "errors": [f"Excel read error: {str(e)}"],
+        }
 
 ```
 
