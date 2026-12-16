@@ -562,6 +562,11 @@ def _reranker(model_name: str):
     return CrossEncoder(model_name)
 
 
+def _has_additional_rules(metric_meta: Dict[str, Any]) -> bool:
+    rules = metric_meta.get("additional_rules")
+    return isinstance(rules, str) and bool(rules.strip())
+
+
 def _has_formula(metric_meta: Dict[str, Any]) -> bool:
     formula = metric_meta.get("formula")
     return formula is not None and str(formula).strip() not in ("", "None", "null")
@@ -1223,19 +1228,13 @@ def _extract_metric_pass(
 def rag_recovery(state: FinancialGraphState) -> dict:
     template_data = list(state.get("excel_data", []) or [])
     selected_pages = sorted(
-    state.get("selected_pages", []) or [],
-    key=lambda p: (
-        _safe_int(
-            p.get("page_number")
-            if p.get("page_number") is not None
-            else p.get("page"),
-            0,
+        state.get("selected_pages", []) or [],
+        key=lambda p: (
+            _safe_int(p.get("page_number") if p.get("page_number") is not None else p.get("page"), 0),
+            p.get("text") or p.get("content") or p.get("page_content") or "",
         ),
-        p.get("text") or p.get("content") or p.get("page_content") or "",
-       ),
     )
     selected_pages = _filter_consolidated_pages(selected_pages)
-   
     selected_pages.reverse()
     errors = list(state.get("errors", []) or [])
 
@@ -1270,11 +1269,18 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     used_amounts: Dict[Tuple[Any, str], Set[str]] = {}
 
     to_extract = sorted(
-        (m for m in excel_data if not _is_calculated_subtotal(m)),
-        key=lambda m: (
-            str(m.get("worksheet") or ""),
-            _safe_int(m.get("row_id"), 0),
-            str(m.get("variable") or ""),
+        (
+            metric for metric in excel_data
+            if not _is_calculated_subtotal(metric)
+            and (
+                _normalize_name(metric.get("worksheet")) != "income_statement"
+                or _has_additional_rules(metric)
+            )
+        ),
+        key=lambda metric: (
+            str(metric.get("worksheet") or ""),
+            _safe_int(metric.get("row_id"), 0),
+            str(metric.get("variable") or ""),
         ),
     )
     if not to_extract:
