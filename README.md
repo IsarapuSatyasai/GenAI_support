@@ -80,7 +80,7 @@ def build_rag_recovery_user_prompt(
     user_prompt: str,
     years: List[Optional[int]],
     context: str,
-    excel_data: list,
+    excel_data: Optional[list] = None,
     worksheet: str = "",
     already_extracted: str = "",
 ) -> str:
@@ -95,7 +95,7 @@ def build_rag_recovery_user_prompt(
     else:
         year_block = "Extract the most recent fiscal period available."
 
-    rules_block = get_additional_rules(excel_data, worksheet)
+    rules_block = get_additional_rules(excel_data or [], worksheet)
 
     extracted_block = (
         f"Already extracted lines in `{worksheet}` "
