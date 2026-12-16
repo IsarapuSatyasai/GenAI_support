@@ -392,15 +392,22 @@ INCOME_STATEMENT_EXPENSE_VARS = {
 
 ### RAG_RECOVERY_NODE
 ```python
+"""RAG recovery node with formula-driven subtotal calculations and audit details.
 
-from typing import Any, Dict, List, Optional, Tuple, Set
+Calculated Income Statement rows are evaluated from the named components in the
+CreditLens template. Unresolved components remain incomplete; only an explicit
+N/A returned after extraction review can contribute zero.
+"""
+
+import ast
 import logging
 import math
 import os
 import re
 import unicodedata
-from uuid import uuid4
 from functools import lru_cache
+from typing import Any, Dict, List, Optional, Set, Tuple
+from uuid import uuid4
 
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.vectorstores import Chroma
@@ -423,6 +430,7 @@ from nodes.answer_questions import (
     detect_years,
     normalize_answer_sign,
 )
+
 from prompts.rag_recovery_config import (
     TEST_WORKSHEET,
     YEAR_RE,
@@ -439,6 +447,7 @@ from prompts.rag_recovery_config import (
 )
 
 logger = logging.getLogger(__name__)
+
 
 def _safe_int(value: Any, default: int = 0) -> int:
     if value is None:
@@ -604,17 +613,29 @@ def _reranker(model_name: str):
     return CrossEncoder(model_name)
 
 
+_FORMULA_REF_RE = re.compile(r"\{([^{}]+)\}")
+_CALCULATED_INCOME_STATEMENT_METRICS = {
+    "gross income",
+    "sustainable ebitda",
+    "ebitda",
+    "ebit",
+    "ebt",
+    "net income before extraordinaries",
+    "net income",
+    "dividends and adjustments",
+}
+
+
 def _has_formula(metric_meta: Dict[str, Any]) -> bool:
-    formula = metric_meta.get("formula")
-    return formula is not None and str(formula).strip() not in ("", "None", "null")
+    formula = str(metric_meta.get("formula") or "").strip()
+    return bool(_FORMULA_REF_RE.search(formula))
 
 
 def _is_calculated_subtotal(metric_meta: Dict[str, Any]) -> bool:
     if metric_meta.get("worksheet") != "Income_Statement":
         return False
-    return _has_formula(metric_meta) or (
-        _normalize_name(metric_meta.get("variable")) == "net income before extraordinaries"
-    )
+    variable = _normalize_name(metric_meta.get("variable"))
+    return variable in _CALCULATED_INCOME_STATEMENT_METRICS or _has_formula(metric_meta)
 
 
 def _empty_answer(metric: Dict[str, Any]) -> Dict[str, Any]:
@@ -626,6 +647,9 @@ def _empty_answer(metric: Dict[str, Any]) -> Dict[str, Any]:
         "page_number": -1,
         "source_fields": [],
         "formula": metric.get("formula"),
+        "calculation_details": None,
+        "calculation_display": "",
+        "extraction_status": "unresolved",
         "source_heading": None,
         "source_text": None,
         "source_link": "N/A",
@@ -864,11 +888,12 @@ def _apply_match(
         return
 
     raw_answer = normalize_answer_sign(str(getattr(match, "answer", "") or "").strip())
-    if str(raw_answer).upper() in ("N/A", "NA", "", "NONE"):
+    is_verified_na = str(raw_answer).strip().upper() in {"N/A", "NA", "NONE"}
+    if not is_verified_na and not str(raw_answer).strip():
         return
 
     worksheet = metric.get("worksheet") or ""
-    amount_key = _normalize_amount_key(str(raw_answer))
+    amount_key = "" if is_verified_na else _normalize_amount_key(str(raw_answer))
     if amount_key and worksheet != "report_metadata":
         used = used_amounts.setdefault((year, worksheet), set())
         if amount_key in used:
@@ -883,26 +908,33 @@ def _apply_match(
         confidence = 0.0
 
     page_number = _safe_int(getattr(match, "page_number", -1), -1)
-
     for item in answers_by_year[year]:
         if (
             _normalize_name(item.get("variable")) == _normalize_name(match_var)
             and _normalize_name(item.get("worksheet")) == _normalize_name(match_ws)
             and item.get("answer") == "N/A"
         ):
-            item["answer"] = raw_answer
+            item["answer"] = "N/A" if is_verified_na else raw_answer
             item["confidence"] = confidence
-            item["source_fields"] = _format_source_fields(
-                getattr(match, "source_fields", None),
-                str(raw_answer),
+            item["extraction_status"] = "verified_na" if is_verified_na else "extracted"
+            item["source_fields"] = (
+                [] if is_verified_na else _format_source_fields(
+                    getattr(match, "source_fields", None), str(raw_answer)
+                )
             )
-            item["source_heading"] = getattr(match, "source_heading", None)
-            item["source_text"] = getattr(match, "source_text", None) or ""
-            item["page_number"] = page_number
+            item["source_heading"] = None if is_verified_na else getattr(
+                match, "source_heading", None
+            )
+            item["source_text"] = "" if is_verified_na else (
+                getattr(match, "source_text", None) or ""
+            )
+            item["page_number"] = -1 if is_verified_na else page_number
             item["formula"] = metric.get("formula")
-            item["source_link"] = _safe_hyperlink(page_number, source_link)
-            item["rag_extracted"] = "Yes"
-            item["retrieved_chunks"] = [
+            item["source_link"] = (
+                "N/A" if is_verified_na else _safe_hyperlink(page_number, source_link)
+            )
+            item["rag_extracted"] = "No" if is_verified_na else "Yes"
+            item["retrieved_chunks"] = [] if is_verified_na else [
                 {
                     "page_number": _safe_int(d.metadata.get("page_number"), -1),
                     "content": d.page_content,
@@ -930,13 +962,16 @@ def _enforce_income_statement_signs(
                     item["answer"] = f"({cleaned})"
 
 
-def _clear_item(item: Dict[str, Any]) -> None:
+def _clear_item(item: Dict[str, Any], extraction_status: str = "unresolved") -> None:
     item["answer"] = "N/A"
     item["page_number"] = -1
     item["source_fields"] = []
     item["source_link"] = "N/A"
     item["source_text"] = None
     item["formula"] = None
+    item["extraction_status"] = extraction_status
+    item["calculation_details"] = None
+    item["calculation_display"] = ""
 
 
 def _reconcile_income_statement_lines(
@@ -1040,7 +1075,7 @@ def _reconcile_income_statement_lines(
                 and "finance expense" in fin_fields
                 and ("lease" in ip_nc_blob or "interest expense" in ip_nc_blob)
             ):
-                _clear_item(int_paid_noncash)
+                _clear_item(int_paid_noncash, extraction_status="verified_na")
                 errors.append(
                     f"Interest Paid - non-cash ({year}) cleared because Finance expense already nets lease interest"
                 )
@@ -1070,7 +1105,7 @@ def _reconcile_income_statement_lines(
             fg_val = _signed_number(forex_gains.get("answer"))
             fl_val = _signed_number(forex_losses.get("answer"))
             if fg_val is not None and fl_val is not None and abs(fl_val) > abs(fg_val):
-                _clear_item(forex_gains)
+                _clear_item(forex_gains, extraction_status="verified_na")
                 errors.append(
                     f"Forex Gains ({year}) cleared because net Forex Losses ({forex_losses['answer']}) applies"
                 )
@@ -1092,7 +1127,176 @@ def _reconcile_income_statement_lines(
                     + str(div_item.get("source_text") or "")
                 )
                 if "changes in equity" in src_blob or "retained earnings" in src_blob:
-                    _clear_item(div_item)
+                    _clear_item(div_item, extraction_status="verified_na")
+
+
+def _evaluate_formula(formula: str, by_var: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    """Evaluate a template formula using only named metric references and arithmetic."""
+    formula = str(formula or "").strip()
+    if formula.startswith("="):
+        formula = formula[1:].strip()
+
+    references = list(_FORMULA_REF_RE.finditer(formula))
+    if not references:
+        return {
+            "status": "error",
+            "formula": formula,
+            "components": [],
+            "missing_components": [],
+            "expression": "",
+            "display": "Formula contains no {metric} references.",
+            "result": None,
+            "message": "Formula contains no {metric} references.",
+        }
+
+    components = []
+    missing_components = []
+    symbols = {}
+    display_values = {}
+
+    for index, ref in enumerate(references):
+        name = ref.group(1).strip()
+        component = by_var.get(_normalize_name(name))
+        answer = component.get("answer") if component else None
+        extraction_status = (
+            component.get("extraction_status", "unresolved") if component else "unresolved"
+        )
+        numeric_value = _signed_number(answer)
+        used_as_zero = False
+
+        if numeric_value is None and str(answer or "").strip().upper() in {"N/A", "NA", "NONE"}:
+            if extraction_status == "verified_na":
+                numeric_value = 0.0
+                used_as_zero = True
+            else:
+                missing_components.append(name)
+        elif numeric_value is None:
+            missing_components.append(name)
+
+        alias = f"component_{index}"
+        if numeric_value is not None:
+            symbols[alias] = numeric_value
+            display_values[ref.group(0)] = "0" if used_as_zero else _format_signed(numeric_value)
+        else:
+            display_values[ref.group(0)] = "N/A (unresolved)"
+
+        components.append({
+            "variable": name,
+            "answer": answer if answer is not None else "N/A",
+            "numeric_value": numeric_value,
+            "extraction_status": extraction_status,
+            "used_as_zero": used_as_zero,
+            "source_fields": list(component.get("source_fields") or []) if component else [],
+            "source_page": component.get("page_number", -1) if component else -1,
+            "source_heading": component.get("source_heading") if component else None,
+            "source_link": component.get("source_link", "N/A") if component else "N/A",
+        })
+
+    alias_index = 0
+
+    def replace_reference(match: re.Match) -> str:
+        nonlocal alias_index
+        alias = f"component_{alias_index}"
+        alias_index += 1
+        return alias
+
+    safe_expression = _FORMULA_REF_RE.sub(replace_reference, formula)
+    display_expression = _FORMULA_REF_RE.sub(
+        lambda match: display_values.get(match.group(0), "N/A (unresolved)"),
+        formula,
+    )
+
+    if missing_components:
+        unique_missing = list(dict.fromkeys(missing_components))
+        component_display = "; ".join(
+            f"{part['variable']}={_format_signed(part['numeric_value'])}"
+            if part["numeric_value"] is not None and not part["used_as_zero"]
+            else (
+                f"{part['variable']}=N/A (verified; used as 0)"
+                if part["used_as_zero"]
+                else f"{part['variable']}=N/A (unresolved)"
+            )
+            for part in components
+        )
+        return {
+            "status": "incomplete",
+            "formula": formula,
+            "components": components,
+            "missing_components": unique_missing,
+            "expression": display_expression,
+            "display": (
+                f"Incomplete calculation — unresolved: {', '.join(unique_missing)}. "
+                f"Components: {component_display}."
+            ),
+            "result": None,
+            "message": "One or more required components are unresolved.",
+        }
+
+    try:
+        tree = ast.parse(safe_expression, mode="eval")
+
+        def evaluate(node: ast.AST) -> float:
+            if isinstance(node, ast.Expression):
+                return evaluate(node.body)
+            if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+                return float(node.value)
+            if isinstance(node, ast.Name) and node.id in symbols:
+                return symbols[node.id]
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+                value = evaluate(node.operand)
+                return value if isinstance(node.op, ast.UAdd) else -value
+            if isinstance(node, ast.BinOp):
+                left, right = evaluate(node.left), evaluate(node.right)
+                if isinstance(node.op, ast.Add):
+                    return left + right
+                if isinstance(node.op, ast.Sub):
+                    return left - right
+                if isinstance(node.op, ast.Mult):
+                    return left * right
+                if isinstance(node.op, ast.Div):
+                    return left / right
+            raise ValueError(f"Unsupported formula element: {type(node).__name__}")
+
+        result = evaluate(tree)
+        if not math.isfinite(result):
+            raise ValueError("Formula result is not finite.")
+    except (SyntaxError, ValueError, ZeroDivisionError, OverflowError) as exc:
+        return {
+            "status": "error",
+            "formula": formula,
+            "components": components,
+            "missing_components": [],
+            "expression": display_expression,
+            "display": f"Calculation error: {exc}",
+            "result": None,
+            "message": str(exc),
+        }
+
+    component_display = "; ".join(
+        f"{part['variable']}={_format_signed(part['numeric_value'])}"
+        if not part["used_as_zero"]
+        else f"{part['variable']}=N/A (verified; used as 0)"
+        for part in components
+    )
+    return {
+        "status": "calculated",
+        "formula": formula,
+        "components": components,
+        "missing_components": [],
+        "expression": display_expression,
+        "display": (
+            f"Components: {component_display}. "
+            f"Calculation: {display_expression} = {_format_signed(result)}"
+        ),
+        "result": result,
+        "message": None,
+    }
+
+
+def _format_calculation_details(details: Any) -> str:
+    if not isinstance(details, dict):
+        return ""
+    return str(details.get("display") or details.get("message") or "")
 
 
 def _compute_income_statement_subtotals(
@@ -1101,38 +1305,53 @@ def _compute_income_statement_subtotals(
     errors: List[str],
 ) -> None:
     rows = sorted(
-        (m for m in excel_data if m.get("worksheet") == "Income_Statement"),
-        key=lambda m: _safe_int(m.get("row_id"), 0),
+        (metric for metric in excel_data if metric.get("worksheet") == "Income_Statement"),
+        key=lambda metric: _safe_int(metric.get("row_id"), 0),
     )
     if not rows:
         return
 
     for year, items in answers_by_year.items():
         by_var = {
-            _normalize_name(it.get("variable")): it
-            for it in items
-            if it.get("worksheet") == "Income_Statement"
+            _normalize_name(item.get("variable")): item
+            for item in items
+            if item.get("worksheet") == "Income_Statement"
         }
-        running, section, section_count, cumulative = 0.0, 0.0, 0, True
-        for m in rows:
-            item = by_var.get(_normalize_name(m.get("variable")))
-            if not _is_calculated_subtotal(m):
-                number = _signed_number(item.get("answer")) if item is not None else None
-                if number is not None:
-                    section += number
-                    section_count += 1
+        for metric in rows:
+            if not _is_calculated_subtotal(metric):
                 continue
-            value = (running if cumulative else 0.0) + section
-            if item is not None and (cumulative or section_count):
-                item["answer"] = _format_signed(value)
-                item["formula"] = "calculated subtotal"
+            item = by_var.get(_normalize_name(metric.get("variable")))
+            if item is None:
+                continue
+
+            formula = str(metric.get("formula") or item.get("formula") or "").strip()
+            details = _evaluate_formula(formula, by_var)
+            item["formula"] = formula
+            item["calculation_details"] = details
+            item["calculation_display"] = _format_calculation_details(details)
+            item["source_fields"] = []
+            item["source_heading"] = None
+            item["source_text"] = None
+            item["source_link"] = "N/A"
+            item["page_number"] = -1
+            item["rag_extracted"] = "No"
+            item["retrieved_chunks"] = []
+
+            if details["status"] == "calculated":
+                item["answer"] = _format_signed(details["result"])
                 item["confidence"] = 1.0
-                errors.append(f"{m['variable'].strip()} ({year}) calculated: {item['answer']}")
-            if cumulative:
-                running = value
-            section, section_count = 0.0, 0
-            if _normalize_name(m.get("variable")) == "net income":
-                cumulative = False
+                item["extraction_status"] = "calculated"
+                errors.append(
+                    f"{metric.get('variable')} ({year}) calculated: {item['answer']}"
+                )
+            else:
+                item["answer"] = "N/A"
+                item["confidence"] = 0.0
+                item["extraction_status"] = f"calculation_{details['status']}"
+                errors.append(
+                    f"{metric.get('variable')} ({year}) {details['status']}: "
+                    f"{item['calculation_display']}"
+                )
 
 
 def _build_deterministic_llm(settings: Any):
@@ -1265,19 +1484,13 @@ def _extract_metric_pass(
 def rag_recovery(state: FinancialGraphState) -> dict:
     template_data = list(state.get("excel_data", []) or [])
     selected_pages = sorted(
-    state.get("selected_pages", []) or [],
-    key=lambda p: (
-        _safe_int(
-            p.get("page_number")
-            if p.get("page_number") is not None
-            else p.get("page"),
-            0,
+        state.get("selected_pages", []) or [],
+        key=lambda p: (
+            _safe_int(p.get("page_number") if p.get("page_number") is not None else p.get("page"), 0),
+            p.get("text") or p.get("content") or p.get("page_content") or "",
         ),
-        p.get("text") or p.get("content") or p.get("page_content") or "",
-       ),
     )
     selected_pages = _filter_consolidated_pages(selected_pages)
-   
     selected_pages.reverse()
     errors = list(state.get("errors", []) or [])
 
@@ -1312,14 +1525,15 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     used_amounts: Dict[Tuple[Any, str], Set[str]] = {}
 
     to_extract = sorted(
-        (m for m in excel_data if not _is_calculated_subtotal(m)),
-        key=lambda m: (
-            str(m.get("worksheet") or ""),
-            _safe_int(m.get("row_id"), 0),
-            str(m.get("variable") or ""),
+        (metric for metric in excel_data if not _is_calculated_subtotal(metric)),
+        key=lambda metric: (
+            str(metric.get("worksheet") or ""),
+            _safe_int(metric.get("row_id"), 0),
+            str(metric.get("variable") or ""),
         ),
     )
     if not to_extract:
+        _compute_income_statement_subtotals(answers_by_year, excel_data, errors)
         latest = years[0] if years else None
         answers = answers_by_year.get(latest, [])
         return {
