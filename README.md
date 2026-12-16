@@ -237,15 +237,6 @@ def read_creditlens_template(state: FinancialGraphState) -> dict:
 
 ### RAG_RECOVERY_NODE
 ```python
-"""Original RAG Recovery NODE with compatibility fixes for the current
-PROMPT, USER_PROMPT, and READ_CREDITLENS_TEMPLATE interfaces.
-
-The original retrieval, reranking, extraction, sign, reconciliation, and
-subtotal logic is retained. Compatibility changes are limited to passing the
-worksheet template rows into the prompt builder and excluding template rule
-rows from the answer metric list.
-"""
-
 from typing import Any, Dict, List, Optional, Tuple, Set
 import logging
 import math
@@ -279,8 +270,8 @@ from nodes.answer_questions import (
 
 logger = logging.getLogger(__name__)
 
-# Set to "Income_Statement" for testing; set to None to run all worksheets.
-TEST_WORKSHEET = "Income_Statement"
+# Set to "Income_Statement" for Income Statement testing; set to None to run all worksheets.
+TEST_SHEET = "Income_Statement"
 
 _YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 _NUMBER_RE = re.compile(
@@ -560,11 +551,6 @@ def _primary_docs_for_worksheet(primary_docs: List[Document], worksheet: str) ->
 @lru_cache(maxsize=2)
 def _reranker(model_name: str):
     return CrossEncoder(model_name)
-
-
-def _has_additional_rules(metric_meta: Dict[str, Any]) -> bool:
-    rules = metric_meta.get("additional_rules")
-    return isinstance(rules, str) and bool(rules.strip())
 
 
 def _has_formula(metric_meta: Dict[str, Any]) -> bool:
@@ -1120,7 +1106,6 @@ def _extract_metric_pass(
     structured_llm: Any,
     settings: Any,
     source_link: str,
-    template_data: List[Dict[str, Any]],
     retrieve_k: int,
     rerank_top_n: int,
     errors: List[str],
@@ -1197,10 +1182,6 @@ def _extract_metric_pass(
                         user_prompt,
                         years,
                         context,
-                        [
-                            item for item in template_data
-                            if item.get("worksheet") == worksheet
-                        ],
                         worksheet=worksheet,
                         already_extracted=already_extracted,
                     )
@@ -1226,7 +1207,7 @@ def _extract_metric_pass(
 
 
 def rag_recovery(state: FinancialGraphState) -> dict:
-    template_data = list(state.get("excel_data", []) or [])
+    excel_data = list(state.get("excel_data", []) or [])
     selected_pages = sorted(
         state.get("selected_pages", []) or [],
         key=lambda p: (
@@ -1235,21 +1216,10 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         ),
     )
     selected_pages = _filter_consolidated_pages(selected_pages)
-    selected_pages.reverse()
     errors = list(state.get("errors", []) or [])
 
-    if TEST_WORKSHEET:
-        template_data = [
-            item for item in template_data
-            if item.get("worksheet") == TEST_WORKSHEET
-        ]
-
-    excel_data = [
-        item for item in template_data
-        if item.get("variable")
-        and item.get("rule_type") != "general"
-        and item.get("variable") not in {"table_name", "table_description"}
-    ]
+    if TEST_SHEET:
+        excel_data = [m for m in excel_data if m.get("worksheet") == TEST_SHEET]
 
     if not selected_pages:
         empty = [_empty_answer(m) for m in excel_data]
@@ -1269,18 +1239,11 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     used_amounts: Dict[Tuple[Any, str], Set[str]] = {}
 
     to_extract = sorted(
-        (
-            metric for metric in excel_data
-            if not _is_calculated_subtotal(metric)
-            and (
-                _normalize_name(metric.get("worksheet")) != "income_statement"
-                or _has_additional_rules(metric)
-            )
-        ),
-        key=lambda metric: (
-            str(metric.get("worksheet") or ""),
-            _safe_int(metric.get("row_id"), 0),
-            str(metric.get("variable") or ""),
+        (m for m in excel_data if not _is_calculated_subtotal(m)),
+        key=lambda m: (
+            str(m.get("worksheet") or ""),
+            _safe_int(m.get("row_id"), 0),
+            str(m.get("variable") or ""),
         ),
     )
     if not to_extract:
@@ -1346,7 +1309,6 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         structured_llm=structured_llm,
         settings=settings,
         source_link=source_link,
-        template_data=template_data,
         retrieve_k=retrieve_k,
         rerank_top_n=rerank_top_n,
         errors=errors,
@@ -1374,7 +1336,6 @@ def rag_recovery(state: FinancialGraphState) -> dict:
             structured_llm=structured_llm,
             settings=settings,
             source_link=source_link,
-            template_data=template_data,
             retrieve_k=retrieve_k * 2,
             rerank_top_n=rerank_top_n + 4,
             errors=errors,
