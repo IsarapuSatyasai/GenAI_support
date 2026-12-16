@@ -154,27 +154,20 @@ def get_user_prompt(metrics: list) -> str:
 ### READ_CREDITLENS_TEMPLATE
 ```python
 
-import logging
+"""
+Read CreditLens template saved in an Excel file.
+Each worksheet contains metrics, definitions, and Additional Rules.
+"""
 
 import pandas as pd
 
 from graph.graph_state import FinancialGraphState
 from template.excel_reader import read_xlsx
 
-logger = logging.getLogger(__name__)
-
-
-def _get_cell_value(row, column):
-    value = row.get(column)
-    return None if pd.isna(value) else value
-
 
 def read_creditlens_template(state: FinancialGraphState) -> dict:
-    excel_path = state.get("excel_path")
-
-    if not excel_path:
-        raise ValueError("Missing excel_path in FinancialGraphState")
-
+    """Read metrics and Additional Rules from the CreditLens template."""
+    excel_path = state["excel_path"]
     creditlens_metrics = []
 
     try:
@@ -182,20 +175,20 @@ def read_creditlens_template(state: FinancialGraphState) -> dict:
 
         for worksheet_name, pd_df in creditlens_dfs.items():
             for _, row in pd_df.iterrows():
-                variable = _get_cell_value(row, "Variable")
-                additional_rules = _get_cell_value(row, "Additional Rules")
+                variable = row.get("Variable")
+                additional_rules = row.get("Additional Rules")
 
-                if isinstance(variable, str):
-                    variable = variable.strip()
+                if pd.isna(variable):
+                    variable = None
 
-                if isinstance(additional_rules, str):
-                    additional_rules = additional_rules.strip() or None
+                if pd.isna(additional_rules):
+                    additional_rules = None
 
                 if variable == "table_description":
                     if additional_rules:
                         creditlens_metrics.append({
                             "worksheet": worksheet_name,
-                            "row_id": _get_cell_value(row, "No"),
+                            "row_id": row.get("No"),
                             "variable": variable,
                             "additional_rules": additional_rules,
                             "rule_type": "general",
@@ -207,104 +200,65 @@ def read_creditlens_template(state: FinancialGraphState) -> dict:
 
                 creditlens_metrics.append({
                     "worksheet": worksheet_name,
-                    "row_id": _get_cell_value(row, "No"),
+                    "row_id": row.get("No"),
                     "variable": variable,
-                    "description": _get_cell_value(row, "Description"),
-                    "formula": _get_cell_value(row, "Formula"),
-                    "remarks": _get_cell_value(row, "Remarks"),
+                    "description": (
+                        row.get("Description")
+                        if pd.notna(row.get("Description"))
+                        else None
+                    ),
+                    "formula": (
+                        row.get("Formula")
+                        if pd.notna(row.get("Formula"))
+                        else None
+                    ),
+                    "remarks": (
+                        row.get("Remarks")
+                        if pd.notna(row.get("Remarks"))
+                        else None
+                    ),
                     "additional_rules": additional_rules,
                 })
-
-        metric_count = sum(
-            1 for item in creditlens_metrics
-            if item.get("rule_type") != "general"
-        )
-        blank_rule_count = sum(
-            1 for item in creditlens_metrics
-            if item.get("rule_type") != "general"
-            and not item.get("additional_rules")
-        )
-
-        if metric_count == 0:
-            raise ValueError(
-                "No metric rows were found in the CreditLens template."
-            )
-
-        logger.info(
-            "CreditLens template loaded: %d metrics, %d with blank Additional Rules",
-            metric_count,
-            blank_rule_count,
-        )
 
         return {
             "excel_data": creditlens_metrics,
             "errors": [],
         }
 
-    except Exception as exc:
-        logger.exception("Failed to read CreditLens template")
-        raise RuntimeError(
-            f"CreditLens template reading failed: {exc}"
-        ) from exc
+    except Exception as e:
+        return {
+            "excel_data": {},
+            "errors": [f"Excel read error: {str(e)}"],
+        }
+
 ```
 
-
-
-### RAG_RECOVERY_NODE
+### RAG_RECOVERY_CONFIG
 ```python
-"""Original RAG Recovery NODE with compatibility fixes for the current
-PROMPT, USER_PROMPT, and READ_CREDITLENS_TEMPLATE interfaces.
+"""Static configuration used by the RAG recovery node.
 
-The original retrieval, reranking, extraction, sign, reconciliation, and
-subtotal logic is retained. Compatibility changes are limited to passing the
-worksheet template rows into the prompt builder and excluding template rule
-rows from the answer metric list.
+Keep retrieval patterns, worksheet mappings, search expansions, and metric
+classification collections in this module. Runtime extraction logic belongs
+in ``nodes/rag_recovery.py``.
 """
 
-from typing import Any, Dict, List, Optional, Tuple, Set
-import logging
-import math
-import os
 import re
-import unicodedata
-from uuid import uuid4
-from functools import lru_cache
 
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_community.vectorstores import Chroma
-from langchain_openai import AzureOpenAIEmbeddings
-from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_core.documents import Document
-from sentence_transformers import CrossEncoder
 
-from custom_lcel_components.llm import create_llm
-from graph.graph_state import FinancialGraphState
-from config import get_settings
-from prompts.user_prompt import get_user_prompt
-from prompts.rag_recovery_prompt import (
-    RAG_RECOVERY_SYSTEM_PROMPT,
-    build_rag_recovery_user_prompt,
-)
-from models import MultiYearExtractionResponse
-from nodes.answer_questions import (
-    build_hyperlink,
-    detect_years,
-    normalize_answer_sign,
-)
-
-logger = logging.getLogger(__name__)
-
-# Set to "Income_Statement" for testing; set to None to run all worksheets.
+# Set to "Income_Statement" for worksheet testing; use None in production
+# when the node should process every worksheet.
 TEST_WORKSHEET = "Income_Statement"
 
-_YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
-_NUMBER_RE = re.compile(
+YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+
+NUMBER_RE = re.compile(
     r"(?<![\w])"
     r"(?:\(|)?"
     r"\d{1,3}(?:[.,\s]\d{3})*(?:[.,]\d+)?"
     r"(?:\)|)?"
 )
-_TABLE_HINT_RE = re.compile(
+
+TABLE_HINT_RE = re.compile(
     r"(?:^|\n)\s*(?:"
     r"consolidated\s+(?:statement|balance\s+sheet|income|profit|cash\s*flow)|"
     r"statement\s+of\s+financial\s+position|"
@@ -313,29 +267,33 @@ _TABLE_HINT_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
-_UNIT_RE = re.compile(
+
+UNIT_RE = re.compile(
     r"\b(?:EUR|USD|GBP|CHF|in\s+thousands?|in\s+millions?|€\s*['']?000|\$\s*['']?000)\b",
     re.IGNORECASE,
 )
-_COMPANY_STATEMENT_RE = re.compile(
+
+COMPANY_STATEMENT_RE = re.compile(
     r"\bcompany\s+statement\s+of\b|"
     r"\bcompany\s+financial\s+statements?\b|"
     r"\bnotes\s+to\s+the\s+company\s+financial\b|"
     r"\bparent\s+company\s+(?:balance\s+sheet|income\s+statement)\b",
     re.IGNORECASE,
 )
-_COMPANY_SECTION_START_RE = re.compile(
+
+COMPANY_SECTION_START_RE = re.compile(
     r"\bcompany\s+financial\s+statements?\b|"
     r"\bcompany\s+statement\s+of\s+(?:financial\s+position|comprehensive\s+income|income)\b|"
     r"\bparent\s+company\s+financial\s+statements?\b",
     re.IGNORECASE,
 )
-_CONSOLIDATED_HINT_RE = re.compile(
+
+CONSOLIDATED_HINT_RE = re.compile(
     r"\bconsolidated\s+(?:statement|balance\s+sheet|income|financial\s+statements?)\b",
     re.IGNORECASE,
 )
 
-_WORKSHEET_PRIMARY_TYPES = {
+WORKSHEET_PRIMARY_TYPES = {
     "Income_Statement": ("income", "profit", "comprehensive income"),
     "Fixed_and_NonCurrent_Assets": ("financial position", "balance sheet"),
     "Current_Assets": ("financial position", "balance sheet"),
@@ -348,22 +306,38 @@ _WORKSHEET_PRIMARY_TYPES = {
     "report_metadata": (),
 }
 
-_QUERY_EXPANSIONS = {
-    "3rd party svc's (sub-contr work)": "Contractor costs subcontracted third-party other operating expenses",
-    "pension costs & empl benefit - cash": "Pension costs defined contribution plans employee benefits",
-    "other labour costs": "Social security costs cash-settled share-based compensation employee benefits",
-    "general costs": "Total other operating expenses contractor costs housing IT marketing",
-    "income from other finan assets - cash": "Finance income finance expense central banks",
-    "income from other finan assets- non-cash": "Other financial results fair value re-measurement FVPL",
+QUERY_EXPANSIONS = {
+    "3rd party svc's (sub-contr work)": (
+        "Contractor costs subcontracted third-party other operating expenses"
+    ),
+    "pension costs & empl benefit - cash": (
+        "Pension costs defined contribution plans employee benefits"
+    ),
+    "other labour costs": (
+        "Social security costs cash-settled share-based compensation employee benefits"
+    ),
+    "general costs": (
+        "Total other operating expenses contractor costs housing IT marketing"
+    ),
+    "income from other finan assets - cash": (
+        "Finance income finance expense central banks"
+    ),
+    "income from other finan assets- non-cash": (
+        "Other financial results fair value re-measurement FVPL"
+    ),
     "income tax - cash": "Current income tax expense income taxes breakdown",
     "income tax - non-cash": "Deferred income tax expense income taxes breakdown",
     "forex losses": "Other financial results net foreign exchange gains losses",
     "forex gains": "Other financial results net foreign exchange gains losses",
-    "extraordinary losses - cash": "Other financial results fair value re-measurement derivative liability",
-    "number of employees": "Total number of employees in headcount workforce metrics",
+    "extraordinary losses - cash": (
+        "Other financial results fair value re-measurement derivative liability"
+    ),
+    "number of employees": (
+        "Total number of employees in headcount workforce metrics"
+    ),
 }
 
-_DOMAIN_TERMS = {
+DOMAIN_TERMS = {
     "goodwill", "inventory", "inventories", "receivable", "receivables",
     "payable", "payables", "depreciation", "amortisation", "amortization",
     "impairment", "revenue", "turnover", "equity", "cash", "lease",
@@ -379,7 +353,7 @@ _DOMAIN_TERMS = {
     "finance", "operating", "expenses", "current", "tax", "taxes",
 }
 
-_INCOME_STATEMENT_EXPENSE_VARS = {
+INCOME_STATEMENT_EXPENSE_VARS = {
     "cost of goods sold 1",
     "cost of goods sold 2",
     "cost of goods sold 3",
@@ -412,6 +386,59 @@ _INCOME_STATEMENT_EXPENSE_VARS = {
     "forex losses",
 }
 
+
+```
+
+
+### RAG_RECOVERY_NODE
+```python
+
+from typing import Any, Dict, List, Optional, Tuple, Set
+import logging
+import math
+import os
+import re
+import unicodedata
+from uuid import uuid4
+from functools import lru_cache
+
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_community.vectorstores import Chroma
+from langchain_openai import AzureOpenAIEmbeddings
+from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.documents import Document
+from sentence_transformers import CrossEncoder
+
+from custom_lcel_components.llm import create_llm
+from graph.graph_state import FinancialGraphState
+from config import get_settings
+from prompts.user_prompt import get_user_prompt
+from prompts.rag_recovery_prompt import (
+    RAG_RECOVERY_SYSTEM_PROMPT,
+    build_rag_recovery_user_prompt,
+)
+from models import MultiYearExtractionResponse
+from nodes.answer_questions import (
+    build_hyperlink,
+    detect_years,
+    normalize_answer_sign,
+)
+from prompts.rag_recovery_config import (
+    TEST_WORKSHEET,
+    YEAR_RE,
+    NUMBER_RE,
+    TABLE_HINT_RE,
+    UNIT_RE,
+    COMPANY_STATEMENT_RE,
+    COMPANY_SECTION_START_RE,
+    CONSOLIDATED_HINT_RE,
+    WORKSHEET_PRIMARY_TYPES,
+    QUERY_EXPANSIONS,
+    DOMAIN_TERMS,
+    INCOME_STATEMENT_EXPENSE_VARS,
+)
+
+logger = logging.getLogger(__name__)
 
 def _safe_int(value: Any, default: int = 0) -> int:
     if value is None:
@@ -575,11 +602,6 @@ def _primary_docs_for_worksheet(primary_docs: List[Document], worksheet: str) ->
 @lru_cache(maxsize=2)
 def _reranker(model_name: str):
     return CrossEncoder(model_name)
-
-
-def _has_additional_rules(metric_meta: Dict[str, Any]) -> bool:
-    rules = metric_meta.get("additional_rules")
-    return isinstance(rules, str) and bool(rules.strip())
 
 
 def _has_formula(metric_meta: Dict[str, Any]) -> bool:
@@ -1243,13 +1265,19 @@ def _extract_metric_pass(
 def rag_recovery(state: FinancialGraphState) -> dict:
     template_data = list(state.get("excel_data", []) or [])
     selected_pages = sorted(
-        state.get("selected_pages", []) or [],
-        key=lambda p: (
-            _safe_int(p.get("page_number") if p.get("page_number") is not None else p.get("page"), 0),
-            p.get("text") or p.get("content") or p.get("page_content") or "",
+    state.get("selected_pages", []) or [],
+    key=lambda p: (
+        _safe_int(
+            p.get("page_number")
+            if p.get("page_number") is not None
+            else p.get("page"),
+            0,
         ),
+        p.get("text") or p.get("content") or p.get("page_content") or "",
+       ),
     )
     selected_pages = _filter_consolidated_pages(selected_pages)
+   
     selected_pages.reverse()
     errors = list(state.get("errors", []) or [])
 
@@ -1284,18 +1312,11 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     used_amounts: Dict[Tuple[Any, str], Set[str]] = {}
 
     to_extract = sorted(
-        (
-            metric for metric in excel_data
-            if not _is_calculated_subtotal(metric)
-            and (
-                _normalize_name(metric.get("worksheet")) != "income_statement"
-                or _has_additional_rules(metric)
-            )
-        ),
-        key=lambda metric: (
-            str(metric.get("worksheet") or ""),
-            _safe_int(metric.get("row_id"), 0),
-            str(metric.get("variable") or ""),
+        (m for m in excel_data if not _is_calculated_subtotal(m)),
+        key=lambda m: (
+            str(m.get("worksheet") or ""),
+            _safe_int(m.get("row_id"), 0),
+            str(m.get("variable") or ""),
         ),
     )
     if not to_extract:
