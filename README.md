@@ -54,6 +54,7 @@ from graph.llm_page_selection_state import LLMPageSelectionState
 
 BATCH_SIZE = 4
 MAX_PAGE_CHARACTERS = 12000
+CONFIDENCE_THRESHOLD = 0.70
 
 
 class PageDecision(BaseModel):
@@ -361,7 +362,10 @@ def select_pages_llm(state: LLMPageSelectionState) -> dict:
 
                 page_decisions.append(decision_data)
 
-                if decision.is_relevant:
+                if (
+                    decision.is_relevant
+                    and decision.confidence >= CONFIDENCE_THRESHOLD
+                ):
                     selected_pages.append(page_record)
 
                 print(
