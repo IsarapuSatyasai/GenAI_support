@@ -1,3 +1,44 @@
+### graph/llm_page_selection_state.py
+```python
+
+"""State schema for experimental LLM page selection."""
+
+from typing import Any, Dict, List, Optional
+from typing_extensions import TypedDict
+from langchain_openai import AzureChatOpenAI
+
+
+class LLMPageSelectionState(TypedDict, total=False):
+    """State shared by the experimental page selection graph."""
+
+    # Inputs
+    excel_path: str
+    pdf_source: str
+    output_path: str
+    pdf_file_name: str
+
+    # Shared processing results
+    excel_data: List[Dict[str, Any]]
+    pdf_pages: List[Any]
+    source_language: str
+    llm: Optional[AzureChatOpenAI]
+    errors: List[str]
+
+    # Existing selector outputs
+    selected_pages: List[Dict[str, Any]]
+    baseline_selected_pages: List[Dict[str, Any]]
+    categorized_pages: Dict[str, List[int]]
+
+    # LLM selector outputs
+    llm_selected_pages: List[Dict[str, Any]]
+    llm_page_decisions: List[Dict[str, Any]]
+    llm_selection_errors: List[str]
+
+    # Comparison output
+    page_selection_comparison: Dict[str, Any]
+
+```
+
 ### nodes/select_pages_llm.py
 ```python
 
@@ -8,7 +49,7 @@ from typing import List
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
-from graph.graph_state import FinancialGraphState
+from graph.llm_page_selection_state import LLMPageSelectionState
 
 
 class PageSelectionDecision(BaseModel):
@@ -32,12 +73,10 @@ class PageSelectionDecision(BaseModel):
     )
     matched_metrics: List[str] = Field(
         default_factory=list,
-        description=(
-            "CreditLens template variables supported by this page."
-        )
+        description="CreditLens template variables supported by this page."
     )
     reason: str = Field(
-        description="Explanation of why the page is relevant or irrelevant."
+        description="Explanation based on the actual page content."
     )
 
 
@@ -100,14 +139,13 @@ def _build_messages(page_number, page_text, template_metrics):
     system_prompt = """
 You are an expert financial document analyst.
 
-Your task is to determine whether an annual report PDF page is
-relevant to extracting information for a CreditLens financial
-spreading template.
+Determine whether an annual report PDF page is relevant to
+extracting information for a CreditLens financial spreading template.
 
 Evaluate the page using the supplied CreditLens metrics and
 the actual content of the page.
 
-Select pages containing useful information for:
+Consider:
 - Income statements and profit and loss information
 - Balance sheets and financial position
 - Cash flow statements
@@ -127,10 +165,10 @@ A page can be relevant even when its terminology differs
 from the CreditLens variable names, provided its context
 supports the financial information required.
 
-Do not assume that a page is relevant if the evidence is
-unclear. Do not invent information that is absent from the page.
+Do not invent information that is absent from the page.
+If evidence is unclear, do not confidently classify it as relevant.
 
-Return a structured decision with:
+Return:
 - Whether the page is relevant
 - Confidence between 0 and 1
 - Relevant categories
@@ -157,7 +195,7 @@ spreading extraction.
     ]
 
 
-def select_pages_llm(state: FinancialGraphState) -> dict:
+def select_pages_llm(state: LLMPageSelectionState) -> dict:
     """Select relevant PDF pages using the connected LLM."""
 
     llm = state.get("llm")
@@ -170,8 +208,7 @@ def select_pages_llm(state: FinancialGraphState) -> dict:
             "llm_selected_pages": [],
             "llm_page_decisions": [],
             "llm_selection_errors": [
-                "LLM is not available. Run connect_llm before "
-                "select_pages_llm."
+                "LLM is not available. Run connect_llm first."
             ],
         }
 
@@ -179,9 +216,7 @@ def select_pages_llm(state: FinancialGraphState) -> dict:
         return {
             "llm_selected_pages": [],
             "llm_page_decisions": [],
-            "llm_selection_errors": [
-                "No parsed PDF pages were provided."
-            ],
+            "llm_selection_errors": ["No parsed PDF pages were provided."],
         }
 
     if not excel_data:
@@ -194,9 +229,7 @@ def select_pages_llm(state: FinancialGraphState) -> dict:
         }
 
     template_metrics = _build_template_context(excel_data)
-    structured_llm = llm.with_structured_output(
-        PageSelectionDecision
-    )
+    structured_llm = llm.with_structured_output(PageSelectionDecision)
 
     selected_pages = []
     page_decisions = []
@@ -233,30 +266,21 @@ def select_pages_llm(state: FinancialGraphState) -> dict:
                 )
             )
 
-            decision_data = (
-                decision.model_dump()
-                if isinstance(decision, BaseModel)
-                else decision
-            )
+            if isinstance(decision, BaseModel):
+                decision_data = decision.model_dump()
+            else:
+                decision_data = decision
 
-            page_record["page_number"] = page_number
-            page_record["text"] = page_text
-            page_record["page_content"] = page_text
-            page_record["llm_selected"] = decision_data[
-                "is_relevant"
-            ]
-            page_record["llm_confidence"] = decision_data[
-                "confidence"
-            ]
-            page_record["llm_categories"] = decision_data[
-                "categories"
-            ]
-            page_record["llm_matched_metrics"] = decision_data[
-                "matched_metrics"
-            ]
-            page_record["llm_selection_reason"] = decision_data[
-                "reason"
-            ]
+            page_record.update({
+                "page_number": page_number,
+                "text": page_text,
+                "page_content": page_text,
+                "llm_selected": decision_data["is_relevant"],
+                "llm_confidence": decision_data["confidence"],
+                "llm_categories": decision_data["categories"],
+                "llm_matched_metrics": decision_data["matched_metrics"],
+                "llm_selection_reason": decision_data["reason"],
+            })
 
             page_decisions.append({
                 "page_number": page_number,
@@ -288,5 +312,6 @@ def select_pages_llm(state: FinancialGraphState) -> dict:
         "llm_page_decisions": page_decisions,
         "llm_selection_errors": errors,
     }
+
 ```
 
