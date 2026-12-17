@@ -42,7 +42,7 @@ class LLMPageSelectionState(TypedDict, total=False):
 ### nodes/select_pages_llm.py
 ```python
 
-"""Select relevant annual report pages using an LLM."""
+"""Select relevant annual report pages using an LLM in batches."""
 
 from typing import List
 
@@ -52,9 +52,16 @@ from pydantic import BaseModel, Field
 from graph.llm_page_selection_state import LLMPageSelectionState
 
 
-class PageSelectionDecision(BaseModel):
+BATCH_SIZE = 4
+MAX_PAGE_CHARACTERS = 12000
+
+
+class PageDecision(BaseModel):
     """Structured decision for one annual report page."""
 
+    page_number: int = Field(
+        description="Original physical PDF page number."
+    )
     is_relevant: bool = Field(
         description="Whether the page is relevant to financial spreading."
     )
@@ -77,6 +84,14 @@ class PageSelectionDecision(BaseModel):
     )
     reason: str = Field(
         description="Explanation based on the actual page content."
+    )
+
+
+class BatchPageSelectionDecision(BaseModel):
+    """Structured decisions for a batch of PDF pages."""
+
+    decisions: List[PageDecision] = Field(
+        description="One independent decision for every supplied PDF page."
     )
 
 
@@ -133,17 +148,18 @@ def _build_template_context(excel_data):
     return metrics
 
 
-def _build_messages(page_number, page_text, template_metrics):
-    """Build the LLM prompt for an individual PDF page."""
+def _build_messages(batch_content, template_metrics):
+    """Build the LLM prompt for a batch of PDF pages."""
 
     system_prompt = """
 You are an expert financial document analyst.
 
-Determine whether an annual report PDF page is relevant to
-extracting information for a CreditLens financial spreading template.
+Determine whether each annual report PDF page is relevant
+to extracting information for a CreditLens financial spreading
+template.
 
-Evaluate the page using the supplied CreditLens metrics and
-the actual content of the page.
+Evaluate every page independently using the supplied
+CreditLens metrics and the actual page content.
 
 Consider:
 - Income statements and profit and loss information
@@ -168,25 +184,30 @@ supports the financial information required.
 Do not invent information that is absent from the page.
 If evidence is unclear, do not confidently classify it as relevant.
 
-Return:
-- Whether the page is relevant
-- Confidence between 0 and 1
-- Relevant categories
-- Matching CreditLens template variables
-- A concise explanation based on page evidence
+Evaluate each supplied page separately. Do not combine
+the decisions of multiple pages.
+
+Return exactly one decision for each supplied page.
+Preserve the original PDF page number in every decision.
 """
 
-    human_prompt = f"""
-Evaluate PDF page number: {page_number}
+    pages_text = "\n\n".join(
+        f"""
+PDF PAGE NUMBER: {item["page_number"]}
 
+PAGE CONTENT:
+{item["text"]}
+"""
+        for item in batch_content
+    )
+
+    human_prompt = f"""
 CreditLens template metrics:
 {template_metrics}
 
-PDF page content:
-{page_text}
+Evaluate the following PDF pages independently:
 
-Decide whether this page should be retained for financial
-spreading extraction.
+{pages_text}
 """
 
     return [
@@ -196,7 +217,7 @@ spreading extraction.
 
 
 def select_pages_llm(state: LLMPageSelectionState) -> dict:
-    """Select relevant PDF pages using the connected LLM."""
+    """Select relevant PDF pages using the connected LLM in batches."""
 
     llm = state.get("llm")
     pdf_pages = state.get("pdf_pages", [])
@@ -216,7 +237,9 @@ def select_pages_llm(state: LLMPageSelectionState) -> dict:
         return {
             "llm_selected_pages": [],
             "llm_page_decisions": [],
-            "llm_selection_errors": ["No parsed PDF pages were provided."],
+            "llm_selection_errors": [
+                "No parsed PDF pages were provided."
+            ],
         }
 
     if not excel_data:
@@ -229,78 +252,137 @@ def select_pages_llm(state: LLMPageSelectionState) -> dict:
         }
 
     template_metrics = _build_template_context(excel_data)
-    structured_llm = llm.with_structured_output(PageSelectionDecision)
+
+    structured_llm = llm.with_structured_output(
+        BatchPageSelectionDecision
+    )
 
     selected_pages = []
     page_decisions = []
 
-    for index, page in enumerate(pdf_pages):
-        if isinstance(page, dict):
-            page_record = dict(page)
-            page_text = (
-                page.get("text")
-                or page.get("page_content")
-                or ""
-            )
-        else:
-            page_record = {
-                "metadata": getattr(page, "metadata", {}) or {}
-            }
-            page_text = getattr(page, "page_content", "") or ""
+    for start in range(0, len(pdf_pages), BATCH_SIZE):
+        batch_pages = pdf_pages[start:start + BATCH_SIZE]
+        batch_content = []
 
-        page_number = _get_page_number(page_record, index)
-        page_text = str(page_text).strip()
+        for index, page in enumerate(batch_pages, start=start):
+            if isinstance(page, dict):
+                page_record = dict(page)
+                page_text = (
+                    page.get("text")
+                    or page.get("page_content")
+                    or ""
+                )
+            else:
+                page_record = {
+                    "metadata": getattr(page, "metadata", {}) or {}
+                }
+                page_text = getattr(page, "page_content", "") or ""
 
-        if not page_text:
-            errors.append(
-                f"Page {page_number}: No text available for evaluation."
-            )
+            page_number = _get_page_number(page_record, index)
+            page_text = str(page_text).strip()
+
+            if not page_text:
+                errors.append(
+                    f"Page {page_number}: No text available for evaluation."
+                )
+                continue
+
+            batch_content.append({
+                "page_number": page_number,
+                "text": page_text[:MAX_PAGE_CHARACTERS],
+                "page_record": page_record,
+            })
+
+        if not batch_content:
             continue
 
         try:
-            decision = structured_llm.invoke(
-                _build_messages(
-                    page_number,
-                    page_text[:12000],
-                    template_metrics,
+            response = structured_llm.invoke(
+                _build_messages(batch_content, template_metrics)
+            )
+
+            decisions = response.decisions
+
+            decision_map = {
+                decision.page_number: decision
+                for decision in decisions
+            }
+
+            expected_page_numbers = {
+                item["page_number"]
+                for item in batch_content
+            }
+
+            returned_page_numbers = set(decision_map)
+
+            missing_pages = (
+                expected_page_numbers - returned_page_numbers
+            )
+            unexpected_pages = (
+                returned_page_numbers - expected_page_numbers
+            )
+
+            if missing_pages:
+                errors.append(
+                    f"Batch starting at page "
+                    f"{batch_content[0]['page_number']}: "
+                    f"Missing decisions for pages "
+                    f"{sorted(missing_pages)}."
                 )
-            )
 
-            if isinstance(decision, BaseModel):
+            if unexpected_pages:
+                errors.append(
+                    f"Batch starting at page "
+                    f"{batch_content[0]['page_number']}: "
+                    f"Unexpected page numbers "
+                    f"{sorted(unexpected_pages)}."
+                )
+
+            for item in batch_content:
+                page_number = item["page_number"]
+                page_record = item["page_record"]
+                decision = decision_map.get(page_number)
+
+                if decision is None:
+                    continue
+
                 decision_data = decision.model_dump()
-            else:
-                decision_data = decision
 
-            page_record.update({
-                "page_number": page_number,
-                "text": page_text,
-                "page_content": page_text,
-                "llm_selected": decision_data["is_relevant"],
-                "llm_confidence": decision_data["confidence"],
-                "llm_categories": decision_data["categories"],
-                "llm_matched_metrics": decision_data["matched_metrics"],
-                "llm_selection_reason": decision_data["reason"],
-            })
+                page_record.update({
+                    "page_number": page_number,
+                    "text": item["text"],
+                    "page_content": item["text"],
+                    "llm_selected": decision.is_relevant,
+                    "llm_confidence": decision.confidence,
+                    "llm_categories": decision.categories,
+                    "llm_matched_metrics": decision.matched_metrics,
+                    "llm_selection_reason": decision.reason,
+                })
 
-            page_decisions.append({
-                "page_number": page_number,
-                **decision_data,
-            })
+                page_decisions.append(decision_data)
 
-            if decision_data["is_relevant"]:
-                selected_pages.append(page_record)
+                if decision.is_relevant:
+                    selected_pages.append(page_record)
 
-            print(
-                f"Page {page_number}: "
-                f"selected={decision_data['is_relevant']}, "
-                f"confidence={decision_data['confidence']}"
-            )
+                print(
+                    f"Page {page_number}: "
+                    f"selected={decision.is_relevant}, "
+                    f"confidence={decision.confidence}"
+                )
 
         except Exception as exc:
             errors.append(
-                f"Page {page_number}: LLM evaluation failed: {exc}"
+                f"Batch starting at page "
+                f"{batch_content[0]['page_number']} failed: {exc}"
             )
 
+    selected_pages.sort(key=lambda page: page["page_number"])
+    page_decisions.sort(key=lambda decision: decision["page_number"])
+
+    print("Batch size:", BATCH_SIZE)
+    print("Total PDF pages:", len(pdf_pages))
+    print("LLM requests:", (len(pdf_pages) + BATCH_SIZE - 1) // BATCH_SIZE)
+    print("LLM evaluated pages:", len(page_decisions))
     print("LLM selected page count:", len(selected_pages))
     print(
         "LLM selected page numbers:",
