@@ -35,6 +35,8 @@ from nodes.answer_questions import (
 
 logger = logging.getLogger(__name__)
 
+TEST_WORKSHEET = "Income_Statement" # Set 'None' to run all worksheets.
+
 _YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 _NUMBER_RE = re.compile(r"(?<![\w])(?:\()?\d{1,3}(?:[.,\s]\d{3})*(?:[.,]\d+)?(?:\))?")
 _COMPANY_STATEMENT_RE = re.compile(
@@ -589,6 +591,11 @@ def _extract_metric_pass(
 
 def rag_recovery(state: FinancialGraphState) -> dict:
     template_data = list(state.get("excel_data", []) or [])
+    if TEST_WORKSHEET:
+        template_data = [
+            item for item in template_data
+            if item.get("worksheet") == TEST_WORKSHEET
+        ]
     selected_pages = sorted(
         state.get("selected_pages", []) or [],
         key=lambda page: (
