@@ -1,15 +1,15 @@
 # LLM-Based PDF Page Selection Integration
 
 Target project: [finance_extraction_data](https://github.com/IsarapuSatyasai/finance_extraction_data/tree/rag_v3)  
-Target branch: \`rag_v3\`
+Target branch: `rag_v3`
 
-Replace the rule-based \`select_pages\` node with \`select_pages_llm\`. The RAG node continues to receive the selected pages through the existing \`selected_pages\` state key. Replace the contents of the files below with the corresponding code.
+Replace the rule-based `select_pages` node with `select_pages_llm`. The RAG node continues to receive the selected pages through the existing `selected_pages` state key. Replace the contents of the files below with the corresponding code.
 
-## 1. \`src/core/graph/graph_workflow.py\`
+## 1. `src/core/graph/graph_workflow.py`
 
 Replace the complete file:
 
-\`\`\`python
+```python
 """Graph builder — primary extraction, then optional RAG recovery."""
 
 from langgraph.graph import StateGraph, START, END
@@ -54,13 +54,13 @@ def build_graph():
 
 
 set_model(build_graph())
-\`\`\`
+```
 
-## 2. \`src/core/nodes/select_pages_llm.py\`
+## 2. `src/core/nodes/select_pages_llm.py`
 
-Replace the complete file. The selector sends truncated text to the page-selection LLM, but retains the full original page text for RAG. It also returns the shared \`selected_pages\` field and generic \`categories\` metadata expected by the existing RAG node.
+Replace the complete file. The selector sends truncated text to the page-selection LLM, but retains the full original page text for RAG. It also returns the shared `selected_pages` field and generic `categories` metadata expected by the existing RAG node.
 
-\`\`\`python
+```python
 """Select relevant annual report pages using an LLM in batches."""
 
 from typing import List
@@ -289,7 +289,7 @@ def select_pages_llm(state: FinancialGraphState) -> dict:
                 page_text = (
                     page.get("text")
                     or page.get("page_content")
-                                       or ""
+                    or ""
                 )
             else:
                 page_record = {
@@ -417,13 +417,13 @@ def select_pages_llm(state: FinancialGraphState) -> dict:
         "llm_page_decisions": page_decisions,
         "errors": errors,
     }
-\`\`\`
+```
 
-## 3. \`src/core/graph/graph_state.py\`
+## 3. `src/core/graph/graph_state.py`
 
 Replace the complete file:
 
-\`\`\`python
+```python
 """Graph state for financial spreading."""
 
 from typing import List, Dict, Any, Optional
@@ -468,15 +468,15 @@ class FinancialGraphState(TypedDict, total=False):
     errors: List[str]
     extraction_completed: bool
     categorized_pages: Dict[str, List[int]]
-\`\`\`
+```
 
-## 4. \`src/core/nodes/connect_llm.py\`
+## 4. `src/core/nodes/connect_llm.py`
 
-No functional change is required in this file. Keep the existing implementation. It must execute before \`select_pages_llm\` so the selector receives the initialized LLM in graph state.
+No functional change is required in this file. Keep the existing implementation. It must execute before `select_pages_llm` so the selector receives the initialized LLM in graph state.
 
 For reference, the current implementation is:
 
-\`\`\`python
+```python
 """Node: Connect to LLM.
 
 Initialises the Azure OpenAI chat model and validates the connection.
@@ -519,26 +519,26 @@ def connect_llm(state: FinancialGraphState) -> dict:
                 f"LLM connection error: {exc}"
             ],
         }
-\`\`\`
+```
 
 ## RAG compatibility
 
-**File:** \`src/core/nodes/rag_recovery.py\`
+**File:** `src/core/nodes/rag_recovery.py`
 
 Do not replace or modify this file for the page-selection integration. It already reads the selected pages from:
 
-\`\`\`python
+```python
 state.get("selected_pages", []) or []
-\`\`\`
+```
 
-The updated selector returns that exact key and retains the full page text. It also supplies \`categories\` and \`page_number\` metadata used downstream.
+The updated selector returns that exact key and retains the full page text. It also supplies `categories` and `page_number` metadata used downstream.
 
 ## Run and validate
 
-1. Replace the three changed files with the code above. Keep \`connect_llm.py\` unchanged.
-2. Ensure the graph imports and registers \`select_pages_llm\`, not the old \`select_pages\`.
+1. Replace the three changed files with the code above. Keep `connect_llm.py` unchanged.
+2. Ensure the graph imports and registers `select_pages_llm`, not the old `select_pages`.
 3. Run the workflow on the same annual reports used to test the rule-based selector.
 4. Compare selected page numbers, missed relevant pages, irrelevant selections, continuation pages, and downstream extraction accuracy.
-5. Inspect \`llm_page_decisions\` and \`errors\` when reviewing selection results.
+5. Inspect `llm_page_decisions` and `errors` when reviewing selection results.
 
-The old \`src/core/nodes/select_pages.py\` can remain in the repository for comparison and rollback. It must not be connected in the production graph.
+The old `src/core/nodes/select_pages.py` can remain in the repository for comparison and rollback. It must not be connected in the production graph.
