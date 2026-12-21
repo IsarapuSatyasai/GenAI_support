@@ -1,7 +1,6 @@
 ### rag_recovery.py
 
 ```python
-
 from typing import Any, Dict, List, Optional, Tuple, Set
 import logging
 import math
@@ -33,22 +32,33 @@ from nodes.answer_questions import (
     normalize_answer_sign,
 )
 
-from prompts.rag_recovery_config import (
-    TEST_WORKSHEET,
-    YEAR_RE as _YEAR_RE,
-    NUMBER_RE as _NUMBER_RE,
-    TABLE_HINT_RE as _TABLE_HINT_RE,
-    UNIT_RE as _UNIT_RE,
-    COMPANY_STATEMENT_RE as _COMPANY_STATEMENT_RE,
-    COMPANY_SECTION_START_RE as _COMPANY_SECTION_START_RE,
-    CONSOLIDATED_HINT_RE as _CONSOLIDATED_HINT_RE,
-    WORKSHEET_PRIMARY_TYPES as _WORKSHEET_PRIMARY_TYPES,
-    QUERY_EXPANSIONS as _QUERY_EXPANSIONS,
-    DOMAIN_TERMS as _DOMAIN_TERMS,
-    INCOME_STATEMENT_EXPENSE_VARS as _INCOME_STATEMENT_EXPENSE_VARS,
-)
 
 logger = logging.getLogger(__name__)
+
+_YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+_NUMBER_RE = re.compile(r"(?<![\w])(?:\()?\d{1,3}(?:[.,\s]\d{3})*(?:[.,]\d+)?(?:\))?")
+_COMPANY_STATEMENT_RE = re.compile(
+    r"\bcompany\s+statement\s+of\b|\bcompany\s+financial\s+statements?\b|"
+    r"\bnotes\s+to\s+the\s+company\s+financial\b|"
+    r"\bparent\s+company\s+(?:balance\s+sheet|income\s+statement)\b",
+    re.IGNORECASE,
+)
+_COMPANY_SECTION_START_RE = re.compile(
+    r"\bcompany\s+financial\s+statements?\b|"
+    r"\bcompany\s+statement\s+of\s+(?:financial\s+position|comprehensive\s+income|income)\b|"
+    r"\bparent\s+company\s+financial\s+statements?\b",
+    re.IGNORECASE,
+)
+_CONSOLIDATED_HINT_RE = re.compile(
+    r"\bconsolidated\s+(?:statement|balance\s+sheet|income|financial\s+statements?)\b",
+    re.IGNORECASE,
+)
+_TABLE_HINT_RE = re.compile(
+    r"(?:^|\n)\s*(?:consolidated\s+(?:statement|balance\s+sheet|income|profit|cash\s*flow)|"
+    r"statement\s+of\s+financial\s+position|notes?\s+to\s+the\s+(?:consolidated\s+)?financial\s+statements)",
+    re.IGNORECASE,
+)
+_UNIT_RE = re.compile(r"\b(?:EUR|USD|GBP|CHF|in\s+thousands?|in\s+millions?)\b", re.IGNORECASE)
 
 def _safe_int(value: Any, default: int = 0) -> int:
     if value is None:
@@ -192,39 +202,9 @@ def _primary_statement_docs(pages: List[Dict[str, Any]]) -> List[Document]:
     return docs
 
 
-def _primary_docs_for_worksheet(primary_docs: List[Document], worksheet: str) -> List[Document]:
-    hints = _WORKSHEET_PRIMARY_TYPES.get(worksheet)
-    if hints is None:
-        return primary_docs
-    if not hints:
-        return []
-    matched = []
-    for doc in primary_docs:
-        first_line = next(
-            (ln.strip().lower() for ln in (doc.page_content or "").splitlines() if ln.strip()),
-            "",
-        )
-        if any(h in first_line for h in hints):
-            matched.append(doc)
-    return matched
-
-
 @lru_cache(maxsize=2)
 def _reranker(model_name: str):
     return CrossEncoder(model_name)
-
-
-def _has_formula(metric_meta: Dict[str, Any]) -> bool:
-    formula = metric_meta.get("formula")
-    return formula is not None and str(formula).strip() not in ("", "None", "null")
-
-
-def _is_calculated_subtotal(metric_meta: Dict[str, Any]) -> bool:
-    if metric_meta.get("worksheet") != "Income_Statement":
-        return False
-    return _has_formula(metric_meta) or (
-        _normalize_name(metric_meta.get("variable")) == "net income before extraordinaries"
-    )
 
 
 def _empty_answer(metric: Dict[str, Any]) -> Dict[str, Any]:
@@ -288,31 +268,31 @@ def _build_inmemory_index(
     )
 
 
-def _label_terms(variable: str, description: str = "") -> List[str]:
-    terms = []
-    t = _normalize_text(variable)
-    if t and t not in {"other", "type", "currency", "name"}:
-        terms.append(t)
-    expansion = _QUERY_EXPANSIONS.get(_normalize_name(variable), "")
-    for source_txt in (expansion, description):
-        norm_src = _normalize_text(source_txt)
-        if norm_src:
-            for token in re.findall(r"[a-z][a-z\-/]{3,}", norm_src):
-                if token in _DOMAIN_TERMS:
-                    terms.append(token)
-    seen, out = set(), []
-    for x in terms:
-        if x not in seen:
-            seen.add(x)
-            out.append(x)
-    return out
+def _label_terms(
+    variable: str,
+    description: str = "",
+    formula: str = "",
+    remarks: str = "",
+) -> List[str]:
+    source = " ".join((variable, description, formula, remarks))
+    terms = re.findall(r"[a-z][a-z0-9&'/-]{2,}", _normalize_text(source))
+    stop_words = {"the", "and", "for", "from", "with", "this", "that"}
+    return list(dict.fromkeys(term for term in terms if term not in stop_words))
 
 
-def _build_retrieval_query(variable: str, worksheet: str, description: str) -> str:
-    expansion = _QUERY_EXPANSIONS.get(_normalize_name(variable), "")
-    base = [variable or "", (worksheet or "").replace("_", " "), expansion]
-    extra = [t for t in _label_terms(variable, description) if t != _normalize_text(variable)][:5]
-    return " ".join(p for p in base + extra if p).strip()
+def _build_retrieval_query(metric: Dict[str, Any]) -> str:
+    fields = (
+        metric.get("variable"),
+        metric.get("worksheet"),
+        metric.get("description"),
+        metric.get("formula"),
+        metric.get("remarks"),
+    )
+    return " ".join(
+        str(value).replace("_", " ").strip()
+        for value in fields
+        if value is not None and str(value).strip()
+    )
 
 
 def _table_structure_score(text: str) -> float:
@@ -346,30 +326,6 @@ def _label_match_score(text: str, labels: List[str]) -> float:
     return min(hits / max(len(labels), 1), 1.0)
 
 
-def _section_boost(doc: Document, worksheet: str) -> float:
-    cats = _normalize_text(str((doc.metadata or {}).get("categories") or ""))
-    ws = _normalize_text(worksheet or "")
-    text_head = (doc.page_content or "")[:800]
-    if _is_company_statement_text(doc.page_content or ""):
-        return -0.5
-    base = 0.15 if (doc.metadata.get("is_primary") or _CONSOLIDATED_HINT_RE.search(text_head)) else 0.0
-    if "metadata" in ws and ("company_metadata" in cats or "auditor_report" in cats):
-        return base + 0.15
-    if "income" in ws and ("income_statement" in cats or "notes_income" in cats):
-        return base + 0.12
-    if "off_balance" in ws and ("notes_balance" in cats or "other_financial_notes" in cats):
-        return base + 0.12
-    if any(k in ws for k in ("asset", "current_assets", "fixed")) and (
-        "balance_sheet" in cats or "notes_balance" in cats
-    ):
-        return base + 0.12
-    if any(k in ws for k in ("liab", "provision", "worth", "equity", "capital")) and (
-        "balance_sheet" in cats or "notes_balance" in cats or "changes_in_equity" in cats
-    ):
-        return base + 0.12
-    return base
-
-
 def _cross_encoder_scores(docs: List[Document], query: str, model_name: str) -> List[float]:
     if not docs:
         return []
@@ -398,37 +354,31 @@ def rerank_financial_chunks(
     *,
     variable: str,
     description: str,
-    worksheet: str,
+    formula: str,
+    remarks: str,
     model_name: str,
     top_n: int,
-    w_semantic: float = 0.45,
-    w_table: float = 0.25,
+    w_semantic: float = 0.65,
+    w_table: float = 0.15,
     w_label: float = 0.20,
-    w_section: float = 0.10,
 ) -> List[Document]:
+    docs = [doc for doc in docs if not _is_company_statement_text(doc.page_content or "")]
     if not docs:
         return []
 
-    docs = [d for d in docs if not _is_company_statement_text(d.page_content or "")]
-    if not docs:
-        return []
-
-    labels = _label_terms(variable, description)
+    labels = _label_terms(variable, description, formula, remarks)
     semantic = _minmax(_cross_encoder_scores(docs, query, model_name))
-
-    scored: List[Tuple[float, int, Document]] = []
-    for i, doc in enumerate(docs):
-        text = doc.page_content or ""
-        final = (
-            w_semantic * semantic[i]
-            + w_table * _table_structure_score(text)
-            + w_label * _label_match_score(text, labels)
-            + w_section * _section_boost(doc, worksheet)
+    scored = []
+    for index, doc in enumerate(docs):
+        score = (
+            w_semantic * semantic[index]
+            + w_table * _table_structure_score(doc.page_content or "")
+            + w_label * _label_match_score(doc.page_content or "", labels)
         )
         page_no = _safe_int((doc.metadata or {}).get("page_number"), 0)
-        scored.append((final, page_no, doc))
+        scored.append((score, page_no, doc))
 
-    scored.sort(key=lambda x: (-round(x[0], 4), x[1], x[2].page_content or ""))
+    scored.sort(key=lambda item: (-round(item[0], 4), item[1], item[2].page_content or ""))
     return [doc for _, __, doc in scored[:top_n]]
 
 
@@ -522,229 +472,6 @@ def _apply_match(
             break
 
 
-def _enforce_income_statement_signs(
-    answers_by_year: Dict[Any, List[Dict[str, Any]]],
-) -> None:
-    for items in answers_by_year.values():
-        for item in items:
-            if item.get("worksheet") != "Income_Statement":
-                continue
-            if _normalize_name(item.get("variable")) not in _INCOME_STATEMENT_EXPENSE_VARS:
-                continue
-            raw = str(item.get("answer") or "").strip()
-            if not raw or raw.upper() in {"N/A", "NA", "NONE", "0"}:
-                continue
-            if not (raw.startswith("(") and raw.endswith(")")):
-                cleaned = raw.lstrip("-").strip()
-                if cleaned and cleaned != "0":
-                    item["answer"] = f"({cleaned})"
-
-
-def _clear_item(item: Dict[str, Any]) -> None:
-    item["answer"] = "N/A"
-    item["page_number"] = -1
-    item["source_fields"] = []
-    item["source_link"] = "N/A"
-    item["source_text"] = None
-    item["formula"] = None
-
-
-def _reconcile_income_statement_lines(
-    answers_by_year: Dict[Any, List[Dict[str, Any]]],
-    errors: List[str],
-) -> None:
-    for year, items in answers_by_year.items():
-        by_var = {
-            _normalize_name(it.get("variable")): it
-            for it in items
-            if it.get("worksheet") == "Income_Statement"
-        }
-
-        pension_item = by_var.get("pension costs & empl benefit - cash")
-        other_labour_item = by_var.get("other labour costs")
-        if pension_item and other_labour_item:
-            pension_val = _signed_number(pension_item.get("answer"))
-            other_labour_val = _signed_number(other_labour_item.get("answer"))
-            other_fields = _normalize_text(" ".join(other_labour_item.get("source_fields") or []))
-            if (
-                pension_val is not None
-                and other_labour_val is not None
-                and "pension" in other_fields
-                and abs(other_labour_val) > abs(pension_val)
-            ):
-                adjusted = other_labour_val - pension_val
-                other_labour_item["answer"] = _format_signed(adjusted)
-                other_labour_item["formula"] = "reconciled residual"
-                errors.append(
-                    f"Other Labour Costs ({year}) adjusted by removing pension: {other_labour_item['answer']}"
-                )
-
-        gen_item = by_var.get("general costs")
-        third_party_item = by_var.get("3rd party svc's (sub-contr work)")
-        lease_item = by_var.get("operating lease payments")
-        if gen_item:
-            gen_val = _signed_number(gen_item.get("answer"))
-            raw_gen_fields = gen_item.get("source_fields") or []
-            gen_fields = _normalize_text(" ".join(raw_gen_fields))
-            if gen_val is not None and "other operating expenses" in gen_fields:
-                gross_other_opex = None
-                for sf in raw_gen_fields:
-                    if "other operating expenses" in _normalize_text(sf):
-                        m_num = re.search(r"(\d[\d,.]*)", sf)
-                        if m_num:
-                            gross_other_opex = float(m_num.group(1).replace(",", ""))
-                            break
-
-                third_val = (
-                    _signed_number(third_party_item.get("answer"))
-                    if third_party_item
-                    else None
-                )
-                lease_val = (
-                    _signed_number(lease_item.get("answer"))
-                    if lease_item
-                    else None
-                )
-
-                # Guard against double-deduction when the LLM already subtracted contractor/lease costs
-                already_reduced = (
-                    gross_other_opex is not None
-                    and abs(abs(gen_val) - gross_other_opex) > 5.0
-                )
-                if not already_reduced:
-                    deducted = 0.0
-                    extra_sources = []
-                    if third_val is not None and abs(gen_val) > abs(third_val):
-                        deducted += third_val
-                        extra_sources.extend(third_party_item.get("source_fields") or [])
-                    if lease_val is not None and abs(gen_val - deducted) > abs(lease_val):
-                        deducted += lease_val
-                        extra_sources.extend(lease_item.get("source_fields") or [])
-
-                    if deducted != 0.0:
-                        gen_item["answer"] = _format_signed(gen_val - deducted)
-                        gen_item["formula"] = "reconciled residual"
-                        gen_item["source_fields"] = _format_source_fields(
-                            list(raw_gen_fields) + extra_sources,
-                            gen_item["answer"],
-                        )
-                        errors.append(
-                            f"General Costs ({year}) adjusted to residual: {gen_item['answer']}"
-                        )
-
-        # Prevent lease interest expense from double-counting when Finance expense is already netted
-        fin_cash_item = by_var.get("income from other finan assets - cash")
-        int_paid_noncash = by_var.get("interest paid - non-cash")
-        if fin_cash_item and int_paid_noncash:
-            fin_fields = _normalize_text(" ".join(fin_cash_item.get("source_fields") or []))
-            ip_nc_val = _signed_number(int_paid_noncash.get("answer"))
-            ip_nc_blob = _normalize_text(
-                " ".join(int_paid_noncash.get("source_fields") or [])
-                + " "
-                + str(int_paid_noncash.get("source_heading") or "")
-                + " "
-                + str(int_paid_noncash.get("source_text") or "")
-            )
-            if (
-                ip_nc_val is not None
-                and "finance expense" in fin_fields
-                and ("lease" in ip_nc_blob or "interest expense" in ip_nc_blob)
-            ):
-                _clear_item(int_paid_noncash)
-                errors.append(
-                    f"Interest Paid - non-cash ({year}) cleared because Finance expense already nets lease interest"
-                )
-
-        
-        tax_cash_item = by_var.get("income tax - cash")
-        tax_noncash_item = by_var.get("income tax - non-cash")
-        if tax_cash_item and tax_noncash_item:
-            tc_val = _signed_number(tax_cash_item.get("answer"))
-            tnc_val = _signed_number(tax_noncash_item.get("answer"))
-            tc_fields = _normalize_text(" ".join(tax_cash_item.get("source_fields") or []))
-            if (
-                tc_val is not None
-                and tnc_val is not None
-                and "current" not in tc_fields
-                and abs(tc_val) > abs(tnc_val)
-            ):
-                tax_cash_item["answer"] = _format_signed(tc_val - tnc_val)
-                tax_cash_item["formula"] = "reconciled residual"
-                errors.append(
-                    f"Income Tax - cash ({year}) adjusted by removing deferred tax: {tax_cash_item['answer']}"
-                )
-
-        forex_gains = by_var.get("forex gains")
-        forex_losses = by_var.get("forex losses")
-        if forex_gains and forex_losses:
-            fg_val = _signed_number(forex_gains.get("answer"))
-            fl_val = _signed_number(forex_losses.get("answer"))
-            if fg_val is not None and fl_val is not None and abs(fl_val) > abs(fg_val):
-                _clear_item(forex_gains)
-                errors.append(
-                    f"Forex Gains ({year}) cleared because net Forex Losses ({forex_losses['answer']}) applies"
-                )
-
-        for post_ni_var in (
-            "dividends - share capital",
-            "dividends - personal withdrawals",
-            "dividends - preferred stock",
-            "dividends - member capital",
-            "adjustment to retained earnings",
-        ):
-            div_item = by_var.get(post_ni_var)
-            if div_item and div_item.get("answer") not in (None, "", "N/A"):
-                src_blob = _normalize_text(
-                    " ".join(div_item.get("source_fields") or [])
-                    + " "
-                    + str(div_item.get("source_heading") or "")
-                    + " "
-                    + str(div_item.get("source_text") or "")
-                )
-                if "changes in equity" in src_blob or "retained earnings" in src_blob:
-                    _clear_item(div_item)
-
-
-def _compute_income_statement_subtotals(
-    answers_by_year: Dict[Any, List[Dict[str, Any]]],
-    excel_data: List[Dict[str, Any]],
-    errors: List[str],
-) -> None:
-    rows = sorted(
-        (m for m in excel_data if m.get("worksheet") == "Income_Statement"),
-        key=lambda m: _safe_int(m.get("row_id"), 0),
-    )
-    if not rows:
-        return
-
-    for year, items in answers_by_year.items():
-        by_var = {
-            _normalize_name(it.get("variable")): it
-            for it in items
-            if it.get("worksheet") == "Income_Statement"
-        }
-        running, section, section_count, cumulative = 0.0, 0.0, 0, True
-        for m in rows:
-            item = by_var.get(_normalize_name(m.get("variable")))
-            if not _is_calculated_subtotal(m):
-                number = _signed_number(item.get("answer")) if item is not None else None
-                if number is not None:
-                    section += number
-                    section_count += 1
-                continue
-            value = (running if cumulative else 0.0) + section
-            if item is not None and (cumulative or section_count):
-                item["answer"] = _format_signed(value)
-                item["formula"] = "calculated subtotal"
-                item["confidence"] = 1.0
-                errors.append(f"{m['variable'].strip()} ({year}) calculated: {item['answer']}")
-            if cumulative:
-                running = value
-            section, section_count = 0.0, 0
-            if _normalize_name(m.get("variable")) == "net income":
-                cumulative = False
-
-
 def _build_deterministic_llm(settings: Any):
     base_llm = create_llm(
         azure_deployment=settings.rag_llm_model,
@@ -774,26 +501,20 @@ def _extract_metric_pass(
 ) -> None:
     do_rerank = getattr(settings, "rag_rerank_enabled", True)
     rerank_model = settings.rag_rerank_model
-    w_semantic = float(getattr(settings, "rag_rerank_w_semantic", 0.45))
-    w_table = float(getattr(settings, "rag_rerank_w_table", 0.25))
+    w_semantic = float(getattr(settings, "rag_rerank_w_semantic", 0.65))
+    w_table = float(getattr(settings, "rag_rerank_w_table", 0.15))
     w_label = float(getattr(settings, "rag_rerank_w_label", 0.20))
-    w_section = float(getattr(settings, "rag_rerank_w_section", 0.10))
 
     retriever = vectorstore.as_retriever(search_kwargs={"k": retrieve_k})
 
     for metric in metrics:
         var = metric.get("variable")
         desc = metric.get("description") or ""
+        formula = metric.get("formula") or ""
+        remarks = metric.get("remarks") or ""
         worksheet = metric.get("worksheet") or ""
-        query = _build_retrieval_query(var or "", worksheet, desc)
-
-        user_metrics = [{
-            "worksheet": worksheet,
-            "variable": var,
-            "description": desc,
-            "formula": metric.get("formula"),
-        }]
-        user_prompt = get_user_prompt(user_metrics)
+        query = _build_retrieval_query(metric)
+        user_prompt = get_user_prompt([metric])
 
         try:
             docs = retriever.invoke(query)
@@ -803,13 +524,13 @@ def _extract_metric_pass(
                     query,
                     variable=var or "",
                     description=desc,
-                    worksheet=worksheet,
+                    formula=formula,
+                    remarks=remarks,
                     model_name=rerank_model,
                     top_n=rerank_top_n,
                     w_semantic=w_semantic,
                     w_table=w_table,
                     w_label=w_label,
-                    w_section=w_section,
                 )
             else:
                 docs = [
@@ -817,10 +538,8 @@ def _extract_metric_pass(
                     if not _is_company_statement_text(d.page_content or "")
                 ]
 
-            sheet_primary_docs = _primary_docs_for_worksheet(primary_docs, worksheet)
-            sheet_primary_pages = {d.metadata["page_number"] for d in sheet_primary_docs}
-
-            context_docs: List[Document] = list(sheet_primary_docs)
+            context_docs: List[Document] = list(primary_docs)
+            sheet_primary_pages = {d.metadata["page_number"] for d in primary_docs}
             seen = set()
             for doc in docs:
                 if _is_company_statement_text(doc.page_content or ""):
@@ -844,10 +563,6 @@ def _extract_metric_pass(
                         user_prompt,
                         years,
                         context,
-                        [
-                            item for item in template_data
-                            if item.get("worksheet") == worksheet
-                        ],
                         worksheet=worksheet,
                         already_extracted=already_extracted,
                     )
@@ -876,14 +591,14 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     template_data = list(state.get("excel_data", []) or [])
     selected_pages = sorted(
         state.get("selected_pages", []) or [],
-        key=lambda p: (
+        key=lambda page: (
             _safe_int(
-                p.get("page_number")
-                if p.get("page_number") is not None
-                else p.get("page"),
+                page.get("page_number")
+                if page.get("page_number") is not None
+                else page.get("page"),
                 0,
             ),
-            p.get("text") or p.get("content") or p.get("page_content") or "",
+            page.get("text") or page.get("content") or page.get("page_content") or "",
         ),
     )
     selected_pages = _filter_consolidated_pages(selected_pages)
@@ -891,16 +606,9 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     selected_pages.reverse()
     errors = list(state.get("errors", []) or [])
 
-    if TEST_WORKSHEET:
-        template_data = [
-            item for item in template_data
-            if item.get("worksheet") == TEST_WORKSHEET
-        ]
-
     excel_data = [
         item for item in template_data
         if item.get("variable")
-        and item.get("rule_type") != "general"
         and item.get("variable") not in {"table_name", "table_description"}
     ]
 
@@ -922,7 +630,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     used_amounts: Dict[Tuple[Any, str], Set[str]] = {}
 
     to_extract = sorted(
-        (m for m in excel_data if not _is_calculated_subtotal(m)),
+        excel_data,
         key=lambda m: (
             str(m.get("worksheet") or ""),
             _safe_int(m.get("row_id"), 0),
@@ -1024,10 +732,6 @@ def rag_recovery(state: FinancialGraphState) -> dict:
             errors=errors,
         )
 
-    _enforce_income_statement_signs(answers_by_year)
-    _reconcile_income_statement_lines(answers_by_year, errors)
-    _compute_income_statement_subtotals(answers_by_year, excel_data, errors)
-
     latest = years[0] if years else None
     answers = answers_by_year.get(latest, [])
 
@@ -1041,7 +745,6 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         "rag_collection_name": "in-memory-chroma",
     }
 ```
-
 ### select_pages_llm.py
 
 ```python
