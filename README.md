@@ -1081,21 +1081,8 @@ def rag_recovery(state: FinancialGraphState) -> dict:
             item for item in template_data
             if item.get("worksheet") == TEST_WORKSHEET
         ]
-    selected_pages = sorted(
-        state.get("selected_pages", []) or [],
-        key=lambda page: (
-            _safe_int(
-                page.get("page_number")
-                if page.get("page_number") is not None
-                else page.get("page"),
-                0,
-            ),
-            page.get("text") or page.get("content") or page.get("page_content") or "",
-        ),
-    )
-    selected_pages = _filter_consolidated_pages(selected_pages)
-   
-    selected_pages.reverse()
+    selected_pages = sorted(state.get("selected_pages", []) or [], key=lambda p: _safe_int(p.get("page_number") if p.get("page_number") is not None else p.get("page"), 0), reverse=True)
+    selected_pages = _filter_consolidated_pages(selected_pages[::-1])[::-1]
     errors = list(state.get("errors", []) or [])
 
     excel_data = [
