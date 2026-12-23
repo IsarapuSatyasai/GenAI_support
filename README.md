@@ -849,6 +849,7 @@ def _context_for_document(document: Document) -> str:
 def _extract_metric_pass(
     *,
     metrics: List[Dict[str, Any]],
+    excel_data: List[Dict[str, Any]],
     years: List[Any],
     answers_by_year: Dict[Any, List[Dict[str, Any]]],
     vectorstore: Chroma,
@@ -934,6 +935,7 @@ def _extract_metric_pass(
                         user_prompt=user_prompt,
                         years=metric_years,
                         context=context,
+                        excel_data=excel_data,
                         worksheet=worksheet,
                         already_extracted=already_extracted,
                         metric=metric,
@@ -1138,6 +1140,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
 
     _extract_metric_pass(
         metrics=to_extract,
+        excel_data=excel_data,
         years=years,
         answers_by_year=answers_by_year,
         vectorstore=vectorstore,
@@ -1165,6 +1168,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
     if still_missing:
         _extract_metric_pass(
             metrics=still_missing,
+            excel_data=excel_data,
             years=years,
             answers_by_year=answers_by_year,
             vectorstore=vectorstore,
