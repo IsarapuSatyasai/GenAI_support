@@ -1,4 +1,4 @@
-### SELECT_PAGE_LLM
+### Select_page_llm
 ```python
 """Select and categorize relevant annual report pages."""
 
@@ -1092,6 +1092,12 @@ def _build_llm_template_context(excel_data):
     ]
 
 
+def _build_template_context(excel_data):
+    """Backward-compatible alias for LLM template context preparation."""
+
+    return _build_llm_template_context(excel_data)
+
+
 def _build_llm_messages(batch, template_metrics):
     """Build the false-positive verification prompt."""
 
@@ -1312,9 +1318,9 @@ def select_pages(state: FinancialGraphState) -> dict:
     final_categories = {category: [] for category in CATEGORY_ORDER}
     for page in selected_pages:
         for category in page.get("categories", []):
-            final_categories.setdefault(category, []).append(
-                page["page_number"]
-            )
+            page_numbers = final_categories.setdefault(category, [])
+            if page["page_number"] not in page_numbers:
+                page_numbers.append(page["page_number"])
 
     selected_page_numbers = [
         page["page_number"] for page in selected_pages
