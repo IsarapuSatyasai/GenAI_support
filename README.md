@@ -1048,7 +1048,7 @@ def _select_candidate_pages(state: FinancialGraphState) -> dict:
 
 BATCH_SIZE = 8
 MAX_PAGE_CHARACTERS = 12000
-CONFIDENCE_THRESHOLD = 0.70
+CONFIDENCE_THRESHOLD = 0.80
 
 
 class PageDecision(BaseModel):
@@ -1125,8 +1125,18 @@ it does not repeat the statement heading or contain a direct metric.
 
 Do not assume a page is relevant just because the first-stage selector
 selected it. Do not invent evidence or metric matches. If the page is
-clearly irrelevant, return is_relevant=false. Use lower confidence only
-when the evidence is genuinely ambiguous.
+clearly irrelevant, return is_relevant=false. Use this confidence rubric consistently:
+- 0.90-1.00: direct, strong evidence; the decision is clear.
+- 0.80-0.89: sufficient evidence for a reliable decision.
+- 0.60-0.79: borderline or incomplete evidence; manual review is needed.
+- 0.00-0.59: very weak evidence; manual review is needed.
+
+For relevance decisions, apply the same criteria across all pages. A
+page should be relevant when its content supports a CreditLens metric,
+financial statement, material financial note, or required continuation.
+Do not use page position or nearby page decisions as a substitute for
+page-level evidence. Do not vary the confidence score merely to force a
+binary outcome.
 
 Return exactly one decision for every supplied page and preserve its
 original physical PDF page number.
@@ -1164,6 +1174,7 @@ def select_pages(state: FinancialGraphState) -> dict:
         deepcopy(page)
         for page in candidate_result.get("selected_pages", [])
     ]
+    candidates.sort(key=lambda page: page.get("page_number", 0))
     for page in candidates:
         page["rule_selected"] = True
     errors = list(candidate_result.get("errors", []))
@@ -1257,19 +1268,37 @@ def select_pages(state: FinancialGraphState) -> dict:
             response = structured_llm.invoke(
                 _build_llm_messages(batch, template_metrics)
             )
-            decision_map = {
-                decision.page_number: decision
-                for decision in response.decisions
-            }
-
             expected_numbers = {
                 item["page_number"] for item in batch
             }
-            unexpected_numbers = set(decision_map) - expected_numbers
+            decision_counts = {}
+            for decision in response.decisions:
+                decision_counts[decision.page_number] = (
+                    decision_counts.get(decision.page_number, 0) + 1
+                )
+
+            decision_map = {
+                decision.page_number: decision
+                for decision in response.decisions
+                if decision.page_number in expected_numbers
+            }
+            unexpected_numbers = {
+                number for number in decision_counts
+                if number not in expected_numbers
+            }
+            duplicate_numbers = {
+                number for number, count in decision_counts.items()
+                if count > 1
+            }
             if unexpected_numbers:
                 errors.append(
                     "LLM returned unexpected page numbers: "
                     f"{sorted(unexpected_numbers)}."
+                )
+            if duplicate_numbers:
+                errors.append(
+                    "LLM returned duplicate decisions for pages: "
+                    f"{sorted(duplicate_numbers)}."
                 )
 
             for item in batch:
@@ -1277,12 +1306,15 @@ def select_pages(state: FinancialGraphState) -> dict:
                 page_number = item["page_number"]
                 decision = decision_map.get(page_number)
 
-                if decision is None:
+                if (
+                    decision is None
+                    or decision_counts.get(page_number, 0) != 1
+                ):
                     page["selected"] = False
                     review_pages.append(page)
                     errors.append(
                         f"Page {page_number}: LLM did not return "
-                        "a decision."
+                        "exactly one valid decision."
                     )
                     continue
 
