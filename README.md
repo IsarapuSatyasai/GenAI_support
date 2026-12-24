@@ -26,7 +26,6 @@ from custom_lcel_components.postretrieval import (
     rerank_chunks,
 )
 from custom_lcel_components.retrieval import retrieve_from_llama_store
-from graph.graph_state import FinancialGraphState
 from models import MultiYearExtractionResponse
 from nodes.answer_questions import (
     build_hyperlink,
@@ -41,8 +40,6 @@ from prompts.user_prompt import get_user_prompt
 
 
 logger = logging.getLogger(__name__)
-
-TEST_WORKSHEET = "Income_Statement"
 YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 NUMBER_RE = re.compile(
     r"(?<![\w])(?:\()?-?\d{1,3}(?:[.,\s]\d{3})*(?:[.,]\d+)?(?:\))?"
@@ -1065,11 +1062,21 @@ def _find_metric_supporting_docs(
     metric: Dict[str, Any],
     prepared_docs: List[Document],
 ) -> List[Document]:
-    """Keep the share-settlement disclosure with the Other Labour Costs context."""
+    """Keep related employee-cost disclosures across multiple report pages."""
     if _normalize_name(metric.get("variable")) != "other labour costs":
         return []
 
+    support_terms = (
+        "employee benefits",
+        "social securities",
+        "share based compensation",
+        "cash settled",
+        "equity settled",
+        "phantom share",
+        "share based payment plan",
+    )
     docs_by_page: Dict[int, List[Document]] = {}
+
     for document in prepared_docs:
         page_number = _safe_int(
             (document.metadata or {}).get("page_number"),
@@ -1078,19 +1085,12 @@ def _find_metric_supporting_docs(
         if page_number >= 0:
             docs_by_page.setdefault(page_number, []).append(document)
 
-    required_terms = (
-        "share based compensation",
-        "cash settled",
-        "equity settled",
-    )
     supporting_docs = []
-
     for page_docs in docs_by_page.values():
-        page_text = " ".join(
+        page_text = _normalize_text(" ".join(
             document.page_content for document in page_docs
-        )
-        normalized = _normalize_text(page_text).replace("-", " ")
-        if all(term in normalized for term in required_terms):
+        )).replace("-", " ")
+        if any(term in page_text for term in support_terms):
             supporting_docs.extend(page_docs)
 
     return supporting_docs
@@ -1255,221 +1255,6 @@ def _metric_missing_years(
     return missing_years
 
 
-def rag_recovery(state: FinancialGraphState) -> dict:
-    """Recover financial values using layout-aware chunks and custom LCEL RAG."""
-    template_data = list(state.get("excel_data", []) or [])
-
-    if TEST_WORKSHEET:
-        template_data = [
-            item for item in template_data
-            if item.get("worksheet") == TEST_WORKSHEET
-        ]
-
-    selected_pages = sorted(
-        state.get("selected_pages", []) or [],
-        key=_page_number,
-    )
-    selected_pages = _filter_consolidated_pages(selected_pages)
-    errors = list(state.get("errors", []) or [])
-
-    excel_data = [
-        item for item in template_data
-        if item.get("variable")
-        and str(item.get("variable")).strip().casefold()
-        not in {"table_name", "table_description"}
-    ]
-
-    if not selected_pages:
-        empty = [_empty_answer(metric) for metric in excel_data]
-        return {
-            "original_answers": empty,
-            "answers": empty,
-            "answers_by_year": {},
-            "years": [],
-            "errors": errors + [
-                "rag_recovery skipped: no selected_pages"
-            ],
-            "use_rag": False,
-        }
-
-    years = detect_years(selected_pages) or [None]
-    answers_by_year = {
-        year: [_empty_answer(metric) for metric in excel_data]
-        for year in years
-    }
-
-    to_extract = sorted(
-        excel_data,
-        key=lambda metric: (
-            str(metric.get("worksheet") or ""),
-            _safe_int(metric.get("row_id"), 0),
-            str(metric.get("variable") or ""),
-        ),
-    )
-
-    if not to_extract:
-        latest = years[0] if years else None
-        answers = answers_by_year.get(latest, [])
-
-        return {
-            "original_answers": answers,
-            "answers": answers,
-            "answers_by_year": answers_by_year,
-            "years": [year for year in years if year is not None],
-            "use_rag": False,
-            "errors": errors,
-        }
-
-    settings = get_settings()
-    source_link = (
-        settings.sharepoint_link
-        + state.get("pdf_file_name", "").replace(" ", "%20")
-    )
-
-    chunk_size = _safe_int(settings.rag_chunk_size, 2000)
-    chunk_overlap = _safe_int(settings.rag_chunk_overlap, 200)
-    top_k = _safe_int(settings.rag_similarity_top_k, 10)
-    rerank_top_n = max(_safe_int(settings.rag_rerank_top_n, 8), 8)
-
-    retrieve_multiplier = max(
-        _safe_int(
-            getattr(settings, "rag_retrieve_multiplier", 1),
-            1,
-        ),
-        1,
-    )
-    retrieve_k = max(top_k * retrieve_multiplier, 20)
-
-    layout_batch_size = _safe_int(
-        getattr(settings, "rag_layout_batch_size", 2),
-        2,
-    )
-    layout_max_input_chars = _safe_int(
-        getattr(settings, "rag_layout_max_input_chars", 12000),
-        12000,
-    )
-
-    collection_name = _build_collection_name()
-
-    try:
-        llm = _build_deterministic_llm(settings)
-
-        prepared_docs = _prepare_layout_aware_chunks(
-            selected_pages=selected_pages,
-            preparation_llm=llm,
-            chunk_size=chunk_size,
-            chunk_overlap=chunk_overlap,
-            batch_size=layout_batch_size,
-            max_input_chars=layout_max_input_chars,
-            errors=errors,
-        )
-
-        if not prepared_docs:
-            return {
-                "errors": errors + [
-                    "rag_recovery: no structural or fallback chunks prepared"
-                ],
-                "use_rag": False,
-            }
-
-        collection_name = _build_index(
-            prepared_docs,
-            collection_name,
-            settings.rag_embedding_model,
-        )
-
-        primary_docs = _prepare_primary_documents(
-            selected_pages,
-            prepared_docs,
-        )
-
-        retrieval_chain = _build_retrieval_chain(
-            embedding_model_name=settings.rag_embedding_model,
-            similarity_top_k=retrieve_k,
-        )
-
-        structured_llm = (
-            llm.with_structured_output(MultiYearExtractionResponse)
-            .with_retry(
-                wait_exponential_jitter=True,
-                stop_after_attempt=3,
-            )
-        )
-
-    except Exception as exc:
-        logger.exception("Failed to prepare or index report pages")
-        return {
-            "errors": errors + [
-                f"Failed to prepare/index report pages: {exc}"
-            ],
-            "use_rag": False,
-        }
-
-    _extract_metric_pass(
-        metrics=to_extract,
-        excel_data=excel_data,
-        years=years,
-        answers_by_year=answers_by_year,
-        retrieval_chain=retrieval_chain,
-        collection_name=collection_name,
-        primary_docs=primary_docs,
-        structured_llm=structured_llm,
-        settings=settings,
-        source_link=source_link,
-        retrieve_top_n=rerank_top_n,
-        errors=errors,
-    )
-
-    still_missing = []
-    retry_years_by_metric = {}
-
-    for metric in to_extract:
-        missing_years = _metric_missing_years(
-            metric,
-            answers_by_year,
-        )
-
-        if missing_years:
-            still_missing.append(metric)
-            retry_years_by_metric[
-                (
-                    str(metric.get("worksheet") or ""),
-                    str(metric.get("variable") or ""),
-                )
-            ] = missing_years
-
-    if still_missing:
-        _extract_metric_pass(
-            metrics=still_missing,
-            excel_data=excel_data,
-            years=years,
-            answers_by_year=answers_by_year,
-            retrieval_chain=_build_retrieval_chain(
-                embedding_model_name=settings.rag_embedding_model,
-                similarity_top_k=retrieve_k * 2,
-            ),
-            collection_name=collection_name,
-            primary_docs=primary_docs,
-            structured_llm=structured_llm,
-            settings=settings,
-            source_link=source_link,
-            retrieve_top_n=rerank_top_n + 4,
-            errors=errors,
-            retry_years_by_metric=retry_years_by_metric,
-        )
-
-    latest = years[0] if years else None
-    answers = answers_by_year.get(latest, [])
-
-    return {
-        "original_answers": answers,
-        "answers": answers,
-        "answers_by_year": answers_by_year,
-        "years": [year for year in years if year is not None],
-        "errors": errors,
-        "use_rag": True,
-        "rag_collection_name": collection_name,
-    }
 
 def _resolve_interactive_metric(
     metric: Dict[str, Any],
