@@ -1046,7 +1046,7 @@ def _select_candidate_pages(state: FinancialGraphState) -> dict:
         "errors": errors,
     }
 
-BATCH_SIZE = 8
+BATCH_SIZE = 1
 MAX_PAGE_CHARACTERS = 12000
 CONFIDENCE_THRESHOLD = 0.80
 
@@ -1167,7 +1167,7 @@ CANDIDATE PAGES:
 
 
 def select_pages(state: FinancialGraphState) -> dict:
-    """Run rule-based selection followed by LLM false-positive filtering."""
+    """Run rule-based selection followed by deterministic LLM filtering."""
 
     candidate_result = _select_candidate_pages(state)
     candidates = [
@@ -1221,8 +1221,12 @@ def select_pages(state: FinancialGraphState) -> dict:
             "errors": errors,
         }
 
+    deterministic_llm = llm
+    if callable(getattr(llm, "bind", None)):
+        deterministic_llm = llm.bind(temperature=0)
+
     structured_llm = (
-        llm.with_structured_output(BatchPageDecision)
+        deterministic_llm.with_structured_output(BatchPageDecision)
         .with_retry(
             wait_exponential_jitter=True,
             stop_after_attempt=3,
