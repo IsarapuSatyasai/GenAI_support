@@ -1,8 +1,8 @@
-### Select_page_llm
 ```python
 """Select and categorize relevant annual report pages."""
 
 from collections import deque
+from copy import deepcopy
 from collections.abc import Mapping
 from typing import List
 
@@ -1160,7 +1160,12 @@ def select_pages(state: FinancialGraphState) -> dict:
     """Run rule-based selection followed by LLM false-positive filtering."""
 
     candidate_result = _select_candidate_pages(state)
-    candidates = candidate_result.get("selected_pages", [])
+    candidates = [
+        deepcopy(page)
+        for page in candidate_result.get("selected_pages", [])
+    ]
+    for page in candidates:
+        page["rule_selected"] = True
     errors = list(candidate_result.get("errors", []))
     llm = state.get("llm")
     excel_data = state.get("excel_data", []) or []
