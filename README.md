@@ -1,7 +1,7 @@
 ### SELECT_PAGE_LLM
 ```python
 
-"""Select relevant annual report pages for a fixed CreditLens template."""
+"""Select annual report pages for a fixed CreditLens template."""
 
 import json
 import re
@@ -13,9 +13,9 @@ from pydantic import BaseModel, Field
 from graph.graph_state import FinancialGraphState
 
 
-BATCH_SIZE = 4
+BATCH_SIZE = 8
 MAX_PAGE_CHARACTERS = 12000
-MAX_CONTEXT_CHARACTERS = 1500
+MAX_CONTEXT_CHARACTERS = 1000
 MAX_RETRY_ATTEMPTS = 2
 
 DecisionStatus = Literal[
@@ -50,38 +50,50 @@ PageType = Literal[
 ]
 
 
-class MetricMapping(BaseModel):
-    """CreditLens variable supported by a page."""
+class StructureDecision(BaseModel):
+    """Document structure classification for one page."""
 
-    variable: str = Field(
-        description="Exact variable name from the CreditLens template."
+    page_number: int
+    reporting_scope: ReportingScope
+    page_type: PageType
+    section_label: str = Field(
+        description="Short description of the section this page belongs to."
     )
+    reason: str
+
+
+class BatchStructureDecision(BaseModel):
+    """Document structure decisions for a batch."""
+
+    decisions: List[StructureDecision]
+
+
+class MetricMapping(BaseModel):
+    """Evidence connecting a page to a CreditLens variable."""
+
+    variable: str
     relationship: Literal[
         "direct_value",
         "breakdown",
+        "reconciliation",
         "explanatory_note",
         "accounting_policy",
-    ] = Field(
-        description="How the page supports the template variable."
-    )
-    evidence: str = Field(
-        description="Exact text excerpt from the current PDF page."
-    )
+    ]
+    evidence: str
 
 
 class PageDecision(BaseModel):
-    """Classification and metric mapping for one PDF page."""
+    """Financial relevance decision for one page."""
 
     page_number: int
     status: DecisionStatus
-    reporting_scope: ReportingScope
-    page_type: PageType
+    confidence: float = Field(ge=0, le=1)
     matched_metrics: List[MetricMapping] = Field(default_factory=list)
     reason: str
 
 
 class BatchPageSelectionDecision(BaseModel):
-    """Decisions returned for a batch of PDF pages."""
+    """Financial relevance decisions for a batch."""
 
     decisions: List[PageDecision]
 
@@ -90,7 +102,7 @@ def _get_page_number(
     page_record: Dict[str, Any],
     index: int,
 ) -> int:
-    """Return the original physical PDF page number."""
+    """Return the physical PDF page number."""
 
     page_number = page_record.get("page_number")
 
@@ -103,21 +115,17 @@ def _get_page_number(
     metadata = page_record.get("metadata") or {}
 
     if isinstance(metadata, dict):
-        metadata_number = metadata.get("page_number")
+        for key in ("page_number", "page"):
+            value = metadata.get(key)
 
-        if metadata_number is not None:
+            if value is None:
+                continue
+
             try:
-                return int(metadata_number)
+                number = int(value)
+                return number + 1 if key == "page" else number
             except (TypeError, ValueError):
-                pass
-
-        metadata_page = metadata.get("page")
-
-        if metadata_page is not None:
-            try:
-                return int(metadata_page) + 1
-            except (TypeError, ValueError):
-                pass
+                continue
 
     return index + 1
 
@@ -139,6 +147,12 @@ def _get_page_record(page: Any) -> tuple[Dict[str, Any], str]:
         page_text = getattr(page, "page_content", "") or ""
 
     return page_record, str(page_text).strip()
+
+
+def _normalize_text(value: str) -> str:
+    """Normalize text for evidence matching."""
+
+    return re.sub(r"\s+", " ", value).strip().casefold()
 
 
 def _build_template_context(
@@ -165,54 +179,50 @@ def _build_template_context(
     return metrics
 
 
-def _normalize_text(value: str) -> str:
-    """Normalize text for matching and duplicate checks."""
-
-    return re.sub(r"\s+", " ", value).strip().lower()
-
-
 def _prepare_pages(
     pdf_pages: List[Any],
 ) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
-    """Normalize all pages without assuming a report structure."""
+    """Normalize pages and identify pages that cannot be evaluated."""
 
     prepared_pages = []
     initial_decisions = []
     errors = []
-    seen_page_numbers: Set[int] = set()
+    seen_pages: Set[int] = set()
 
     for index, page in enumerate(pdf_pages):
         page_record, full_text = _get_page_record(page)
         page_number = _get_page_number(page_record, index)
 
-        if page_number in seen_page_numbers:
+        if page_number in seen_pages:
             errors.append(
-                f"Duplicate physical page number: {page_number}."
+                f"Duplicate physical PDF page number: {page_number}."
             )
             initial_decisions.append({
                 "page_number": page_number,
                 "status": "REVIEW_REQUIRED",
                 "reporting_scope": "unknown",
                 "page_type": "other",
+                "section_label": "",
                 "matched_metrics": [],
-                "reason": "Duplicate physical page number detected.",
+                "reason": "Duplicate physical PDF page number.",
             })
             continue
 
-        seen_page_numbers.add(page_number)
+        seen_pages.add(page_number)
 
         if not full_text:
+            errors.append(
+                f"Page {page_number}: No extracted text available."
+            )
             initial_decisions.append({
                 "page_number": page_number,
                 "status": "REVIEW_REQUIRED",
                 "reporting_scope": "unknown",
                 "page_type": "other",
+                "section_label": "",
                 "matched_metrics": [],
                 "reason": "No extracted text is available.",
             })
-            errors.append(
-                f"Page {page_number}: No extracted text available."
-            )
             continue
 
         page_record.update({
@@ -234,14 +244,13 @@ def _build_neighbor_context(
     pages: List[Dict[str, Any]],
     index: int,
 ) -> str:
-    """Provide limited context from adjacent physical PDF pages."""
+    """Return limited context from adjacent physical pages."""
 
     context = []
 
     for neighbor_index in (index - 1, index + 1):
         if 0 <= neighbor_index < len(pages):
             neighbor = pages[neighbor_index]
-
             context.append({
                 "page_number": neighbor["page_number"],
                 "text": neighbor["text"][:MAX_CONTEXT_CHARACTERS],
@@ -250,92 +259,134 @@ def _build_neighbor_context(
     return json.dumps(context, ensure_ascii=False)
 
 
-def _build_messages(
+def _build_structure_messages(
+    batch: List[Dict[str, Any]],
+) -> List[Any]:
+    """Build a report-independent document structure prompt."""
+
+    system_prompt = """
+You are an expert annual report structure analyst.
+
+Identify the reporting scope and document section of every supplied
+physical PDF page.
+
+The report is unknown. Do not assume a company, industry, country,
+accounting standard, terminology, page order, or document structure.
+
+Use the actual page content and neighboring-page context.
+
+Identify the reporting entity represented by the page:
+- consolidated: group or consolidated reporting entity
+- parent_company: parent entity's own financial statements
+- standalone: an individual entity's financial statements
+- subsidiary: a subsidiary entity's financial statements
+- segment: a business or geographical segment
+- other: another identifiable reporting scope
+- unknown: insufficient evidence to determine scope
+
+Identify the page type from its content.
+
+A financial note should be identified as a financial_note even when
+it contains no primary statement.
+
+Use section_label to describe the section in natural language.
+Keep the label consistent for pages that clearly belong to the same
+section. Do not invent section boundaries.
+
+Do not infer reporting scope from physical page numbers.
+
+If the page is a continuation page, use neighboring-page context.
+If scope cannot be determined reliably, return unknown.
+
+Return exactly one decision for every supplied page.
+Preserve the original physical PDF page number.
+"""
+
+    pages_text = [
+        {
+            "page_number": item["page_number"],
+            "content": item["text"][:MAX_PAGE_CHARACTERS],
+            "neighboring_pages": item["neighbor_context"],
+        }
+        for item in batch
+    ]
+
+    human_prompt = (
+        "Classify the following annual report pages:\n"
+        + json.dumps(pages_text, ensure_ascii=False)
+    )
+
+    return [
+        SystemMessage(content=system_prompt),
+        HumanMessage(content=human_prompt),
+    ]
+
+
+def _build_selection_messages(
     batch: List[Dict[str, Any]],
     template_metrics: List[Dict[str, Any]],
     expected_scope: str,
 ) -> List[Any]:
-    """Build a report-independent, template-driven prompt."""
+    """Build the strict CreditLens relevance prompt."""
 
     system_prompt = """
-You are an expert financial document analyst supporting
-CreditLens financial spreading.
+You are an expert financial analyst performing CreditLens page selection.
 
-Your task is to identify annual report pages that contain information
-required to populate or interpret the supplied CreditLens template.
+The supplied CreditLens template is fixed.
+The annual report is unknown and may use different terminology,
+accounting standards, layouts, and section structures.
 
-The CreditLens template is the fixed reference.
-The annual report is an unknown document. Do not assume a particular
-company, industry, country, accounting standard, document structure,
-page order, terminology, or reporting format.
+Evaluate each page against the actual template variables and the
+provided document structure information.
 
-DOCUMENT UNDERSTANDING
+A page is RELEVANT only if:
+1. It belongs to the expected reporting scope.
+2. It supports at least one supplied CreditLens template variable.
+3. Its evidence has a clear financial relationship to that variable.
 
-1. Interpret the actual content of every supplied page.
-2. Identify its financial reporting scope, such as consolidated,
-   parent-company, standalone, subsidiary, segment, other, or unknown.
-3. Identify its page type based on its actual content.
-4. Use neighboring pages as context to understand continuation pages,
-   note disclosures, and section transitions.
-5. Do not infer section membership from physical page numbers.
-6. Do not assume that similar headings always have identical meanings.
+Accept these relationships:
+- direct_value: contains the financial value.
+- breakdown: provides a component or breakdown of the value.
+- reconciliation: explains movements or reconciles balances.
+- explanatory_note: explains a relevant financial amount.
+- accounting_policy: explains a policy necessary to interpret a
+  relevant template variable.
 
-TEMPLATE MAPPING
+Do not select a page only because it contains financial terminology,
+general company information, operational information, or risk language.
 
-1. Use only the supplied CreditLens template variables.
-2. Map a page to a variable only when its content supports that variable.
-3. Recognize equivalent financial terminology and accounting terminology.
-4. Consider direct values, financial breakdowns, explanatory notes,
-   and accounting policies.
-5. A note can be relevant even when it does not contain a direct
-   financial statement value.
-6. Do not invent variable names or financial information.
-7. Do not map a page to a variable based only on generic financial
-   terminology.
+A page containing generic accounting policies is not automatically
+relevant. The policy must support a supplied template variable.
 
-REPORTING SCOPE
+A table of contents, section divider, generic company profile,
+management commentary, or unrelated narrative is not relevant unless
+its actual content directly supports a supplied template variable.
 
-The expected reporting scope is supplied separately.
-Use it to determine which reporting entity's information is required.
-If it is unspecified, do not assume consolidated or standalone scope.
-Identify the actual scope and flag ambiguity where necessary.
+Do not map a page to a variable based on the variable name alone.
+The page evidence must support the meaning of the variable.
 
-PAGE CLASSIFICATION
+Use exact variable names from the supplied template.
+For each mapping, provide an exact excerpt from the current page.
+Do not use neighboring pages as evidence.
 
-RELEVANT:
-The page supports at least one CreditLens template variable and
-belongs to the required reporting scope.
+If the page appears relevant but its mapping or reporting scope is
+ambiguous, return REVIEW_REQUIRED.
 
-NOT_RELEVANT:
-The page does not support the supplied template or belongs to a
-reporting scope that is outside the required scope.
-
-REVIEW_REQUIRED:
-The page may be relevant, but its scope, content, or metric mapping
-cannot be established reliably.
-
-EVIDENCE
-
-For every mapped variable, provide a short exact excerpt from the
-current page. Do not quote neighboring pages as current-page evidence.
-
-A page should not be marked RELEVANT without at least one valid
-template variable mapping and corresponding evidence.
-
-OUTPUT
+If no template variable is supported, return NOT_RELEVANT.
 
 Return exactly one decision for every supplied page.
-Preserve the original physical PDF page number.
-Do not omit pages or return duplicate decisions.
-Use REVIEW_REQUIRED when information is ambiguous.
+Preserve the physical PDF page number.
 """
 
-    pages_text = []
+    page_data = []
 
     for item in batch:
-        pages_text.append({
+        page_data.append({
             "page_number": item["page_number"],
-            "current_page_content": item["text"][:MAX_PAGE_CHARACTERS],
+            "reporting_scope": item["reporting_scope"],
+            "page_type": item["page_type"],
+            "section_label": item["section_label"],
+            "page_content": item["text"][:MAX_PAGE_CHARACTERS],
             "neighboring_pages": item["neighbor_context"],
         })
 
@@ -343,11 +394,11 @@ Use REVIEW_REQUIRED when information is ambiguous.
 EXPECTED REPORTING SCOPE:
 {expected_scope}
 
-CREDITLENS TEMPLATE METRICS:
+CREDITLENS TEMPLATE:
 {json.dumps(template_metrics, ensure_ascii=False, default=str)}
 
-PAGES TO EVALUATE:
-{json.dumps(pages_text, ensure_ascii=False)}
+PAGES:
+{json.dumps(page_data, ensure_ascii=False)}
 """
 
     return [
@@ -361,12 +412,12 @@ def _validate_decision(
     page_text: str,
     valid_metrics: Set[str],
     expected_scope: str,
+    detected_scope: str,
 ) -> PageDecision:
-    """Validate page evidence, metric references, and reporting scope."""
-
-    validated_mappings = []
+    """Validate metric names, evidence, and reporting scope."""
 
     normalized_page_text = _normalize_text(page_text)
+    validated_mappings = []
 
     for mapping in decision.matched_metrics:
         variable = mapping.variable.strip()
@@ -385,86 +436,114 @@ def _validate_decision(
 
     decision.matched_metrics = validated_mappings
 
-    if decision.status == "RELEVANT":
-        if not validated_mappings:
+    if expected_scope != "unspecified":
+        if detected_scope == "unknown":
             decision.status = "REVIEW_REQUIRED"
             decision.reason = (
-                "No valid template variable mapping with verifiable "
-                f"page evidence. Original assessment: {decision.reason}"
+                "Reporting scope could not be established reliably."
             )
+            return decision
 
-        elif (
-            expected_scope != "unspecified"
-            and decision.reporting_scope == "unknown"
-        ):
-            decision.status = "REVIEW_REQUIRED"
-            decision.reason = (
-                "The reporting scope could not be established."
-            )
-
-        elif (
-            expected_scope != "unspecified"
-            and decision.reporting_scope != expected_scope
-        ):
+        if detected_scope != expected_scope:
             decision.status = "NOT_RELEVANT"
+            decision.matched_metrics = []
             decision.reason = (
-                "The page reporting scope does not match the "
-                "required CreditLens reporting scope."
+                "Page reporting scope does not match the required "
+                "CreditLens reporting scope."
             )
+            return decision
+
+    if decision.status == "RELEVANT" and not validated_mappings:
+        decision.status = "REVIEW_REQUIRED"
+        decision.reason = (
+            "No valid template variable mapping with verifiable "
+            "evidence was returned."
+        )
+
+    if (
+        decision.status == "RELEVANT"
+        and decision.confidence < 0.80
+    ):
+        decision.status = "REVIEW_REQUIRED"
+        decision.reason = (
+            "The model confidence is below the configured "
+            "selection threshold. "
+            f"Original assessment: {decision.reason}"
+        )
 
     return decision
 
 
-def _invoke_single_page(
+def _invoke_structure_batch(
     structured_llm: Any,
-    item: Dict[str, Any],
-    template_metrics: List[Dict[str, Any]],
-    valid_metrics: Set[str],
-    expected_scope: str,
-) -> PageDecision:
-    """Retry an individual page if its batch decision is missing."""
+    batch: List[Dict[str, Any]],
+) -> Dict[int, StructureDecision]:
+    """Classify document structure for one batch."""
 
     response = structured_llm.invoke(
-        _build_messages(
-            [item],
+        _build_structure_messages(batch)
+    )
+
+    expected = {
+        item["page_number"] for item in batch
+    }
+    results = {}
+
+    for decision in response.decisions:
+        if decision.page_number not in expected:
+            continue
+
+        if decision.page_number in results:
+            continue
+
+        results[decision.page_number] = decision
+
+    return results
+
+
+def _invoke_selection_batch(
+    structured_llm: Any,
+    batch: List[Dict[str, Any]],
+    template_metrics: List[Dict[str, Any]],
+    expected_scope: str,
+) -> Dict[int, PageDecision]:
+    """Classify financial relevance for one batch."""
+
+    response = structured_llm.invoke(
+        _build_selection_messages(
+            batch,
             template_metrics,
             expected_scope,
         )
     )
 
-    if len(response.decisions) != 1:
-        raise ValueError(
-            "Expected exactly one decision for the individual page."
-        )
+    expected = {
+        item["page_number"] for item in batch
+    }
+    results = {}
 
-    decision = response.decisions[0]
+    for decision in response.decisions:
+        if decision.page_number not in expected:
+            continue
 
-    if decision.page_number != item["page_number"]:
-        raise ValueError(
-            f"Expected page {item['page_number']}, "
-            f"received page {decision.page_number}."
-        )
+        if decision.page_number in results:
+            continue
 
-    return _validate_decision(
-        decision,
-        item["text"],
-        valid_metrics,
-        expected_scope,
-    )
+        results[decision.page_number] = decision
+
+    return results
 
 
 def select_pages_llm(state: FinancialGraphState) -> dict:
-    """Select relevant annual report pages for CreditLens."""
+    """Select annual report pages for the CreditLens template."""
 
     llm = state.get("llm")
     pdf_pages = state.get("pdf_pages", []) or []
     excel_data = state.get("excel_data", []) or []
     errors = list(state.get("errors", []) or [])
 
-    # Set this in graph state when the template has a defined
-    # consolidated, parent-company, or standalone reporting scope.
     expected_scope = str(
-        state.get("expected_reporting_scope") or "unspecified"
+        state.get("expected_reporting_scope") or "consolidated"
     ).strip().lower()
 
     allowed_scopes = {
@@ -478,16 +557,17 @@ def select_pages_llm(state: FinancialGraphState) -> dict:
     }
 
     if expected_scope not in allowed_scopes:
-        expected_scope = "unspecified"
         errors.append(
-            "Unrecognized expected reporting scope. "
-            "Scope matching will be treated as unspecified."
+            f"Unsupported reporting scope '{expected_scope}'. "
+            "Using consolidated scope."
         )
+        expected_scope = "consolidated"
 
     if llm is None:
         return {
             "selected_pages": [],
             "review_pages": [],
+            "excluded_pages": [],
             "llm_page_decisions": [],
             "errors": errors + ["LLM is not available."],
         }
@@ -496,6 +576,7 @@ def select_pages_llm(state: FinancialGraphState) -> dict:
         return {
             "selected_pages": [],
             "review_pages": [],
+            "excluded_pages": [],
             "llm_page_decisions": [],
             "errors": errors + ["No parsed PDF pages were provided."],
         }
@@ -506,6 +587,7 @@ def select_pages_llm(state: FinancialGraphState) -> dict:
         return {
             "selected_pages": [],
             "review_pages": [],
+            "excluded_pages": [],
             "llm_page_decisions": [],
             "errors": errors + [
                 "No usable CreditLens template metrics were provided."
@@ -513,89 +595,173 @@ def select_pages_llm(state: FinancialGraphState) -> dict:
         }
 
     valid_metrics = {
-        metric["variable"]
-        for metric in template_metrics
+        metric["variable"] for metric in template_metrics
     }
 
-    prepared_pages, page_decisions, preparation_errors = _prepare_pages(
+    pages, initial_decisions, preparation_errors = _prepare_pages(
         pdf_pages
     )
     errors.extend(preparation_errors)
 
-    for index, item in enumerate(prepared_pages):
+    for index, item in enumerate(pages):
         item["neighbor_context"] = _build_neighbor_context(
-            prepared_pages,
+            pages,
             index,
         )
 
-    structured_llm = llm.with_structured_output(
+    structure_llm = llm.with_structured_output(
+        BatchStructureDecision
+    )
+    selection_llm = llm.with_structured_output(
         BatchPageSelectionDecision
     )
 
-    for start in range(0, len(prepared_pages), BATCH_SIZE):
-        batch = prepared_pages[start:start + BATCH_SIZE]
-        expected_pages = {
-            item["page_number"] for item in batch
-        }
-        decision_map = {}
+    structure_by_page = {}
 
-        try:
-            response = structured_llm.invoke(
-                _build_messages(
+    for start in range(0, len(pages), BATCH_SIZE):
+        batch = pages[start:start + BATCH_SIZE]
+        results = {}
+
+        for attempt in range(MAX_RETRY_ATTEMPTS):
+            try:
+                results = _invoke_structure_batch(
+                    structure_llm,
+                    batch,
+                )
+                break
+            except Exception as exc:
+                if attempt == MAX_RETRY_ATTEMPTS - 1:
+                    errors.append(
+                        f"Structure batch at page "
+                        f"{batch[0]['page_number']} failed: {exc}"
+                    )
+
+        for item in batch:
+            page_number = item["page_number"]
+            structure = results.get(page_number)
+
+            if structure is None:
+                structure_by_page[page_number] = None
+                continue
+
+            structure_by_page[page_number] = structure
+
+            item["reporting_scope"] = structure.reporting_scope
+            item["page_type"] = structure.page_type
+            item["section_label"] = structure.section_label
+
+    page_decisions = list(initial_decisions)
+
+    eligible_pages = []
+
+    for item in pages:
+        page_number = item["page_number"]
+        structure = structure_by_page.get(page_number)
+
+        if structure is None:
+            page_decisions.append({
+                "page_number": page_number,
+                "status": "REVIEW_REQUIRED",
+                "reporting_scope": "unknown",
+                "page_type": "other",
+                "section_label": "",
+                "matched_metrics": [],
+                "confidence": 0.0,
+                "reason": "Document structure classification failed.",
+            })
+            continue
+
+        item["reporting_scope"] = structure.reporting_scope
+        item["page_type"] = structure.page_type
+        item["section_label"] = structure.section_label
+
+        if structure.page_type in {
+            "table_of_contents",
+            "section_divider",
+        }:
+            page_decisions.append({
+                "page_number": page_number,
+                "status": "NOT_RELEVANT",
+                "reporting_scope": structure.reporting_scope,
+                "page_type": structure.page_type,
+                "section_label": structure.section_label,
+                "matched_metrics": [],
+                "confidence": 1.0,
+                "reason": "Structural page without financial data.",
+            })
+            continue
+
+        if expected_scope != "unspecified":
+            if structure.reporting_scope == "unknown":
+                page_decisions.append({
+                    "page_number": page_number,
+                    "status": "REVIEW_REQUIRED",
+                    "reporting_scope": "unknown",
+                    "page_type": structure.page_type,
+                    "section_label": structure.section_label,
+                    "matched_metrics": [],
+                    "confidence": 0.0,
+                    "reason": "Reporting scope could not be identified.",
+                })
+                continue
+
+            if structure.reporting_scope != expected_scope:
+                page_decisions.append({
+                    "page_number": page_number,
+                    "status": "NOT_RELEVANT",
+                    "reporting_scope": structure.reporting_scope,
+                    "page_type": structure.page_type,
+                    "section_label": structure.section_label,
+                    "matched_metrics": [],
+                    "confidence": 1.0,
+                    "reason": (
+                        "Page belongs to a reporting scope outside "
+                        "the required CreditLens scope."
+                    ),
+                })
+                continue
+
+        eligible_pages.append(item)
+
+    for start in range(0, len(eligible_pages), BATCH_SIZE):
+        batch = eligible_pages[start:start + BATCH_SIZE]
+        results = {}
+
+        for attempt in range(MAX_RETRY_ATTEMPTS):
+            try:
+                results = _invoke_selection_batch(
+                    selection_llm,
                     batch,
                     template_metrics,
                     expected_scope,
                 )
-            )
-
-            for decision in response.decisions:
-                page_number = decision.page_number
-
-                if page_number not in expected_pages:
+                break
+            except Exception as exc:
+                if attempt == MAX_RETRY_ATTEMPTS - 1:
                     errors.append(
-                        f"Unexpected page {page_number} returned "
-                        "by the LLM."
+                        f"Selection batch at page "
+                        f"{batch[0]['page_number']} failed: {exc}"
                     )
-                    continue
-
-                if page_number in decision_map:
-                    errors.append(
-                        f"Duplicate decision for page {page_number}."
-                    )
-                    continue
-
-                decision_map[page_number] = decision
-
-        except Exception as exc:
-            errors.append(
-                f"Batch starting at page {batch[0]['page_number']} "
-                f"failed: {exc}"
-            )
 
         for item in batch:
             page_number = item["page_number"]
-            decision = decision_map.get(page_number)
+            decision = results.get(page_number)
 
-            if decision is not None:
-                decision = _validate_decision(
-                    decision,
-                    item["text"],
-                    valid_metrics,
-                    expected_scope,
-                )
-            else:
+            if decision is None:
                 retry_error = None
 
                 for _ in range(MAX_RETRY_ATTEMPTS):
                     try:
-                        decision = _invoke_single_page(
-                            structured_llm,
-                            item,
+                        results_single = _invoke_selection_batch(
+                            selection_llm,
+                            [item],
                             template_metrics,
-                            valid_metrics,
                             expected_scope,
                         )
-                        break
+                        decision = results_single.get(page_number)
+
+                        if decision is not None:
+                            break
                     except Exception as exc:
                         retry_error = exc
 
@@ -603,26 +769,36 @@ def select_pages_llm(state: FinancialGraphState) -> dict:
                     decision = PageDecision(
                         page_number=page_number,
                         status="REVIEW_REQUIRED",
-                        reporting_scope="unknown",
-                        page_type="other",
+                        confidence=0.0,
                         matched_metrics=[],
                         reason=(
-                            "LLM decision failed after retries: "
+                            "Page classification failed after retries: "
                             f"{retry_error}"
                         ),
                     )
 
-            decision_data = decision.model_dump()
-            decision_data["source_index"] = (
-                prepared_pages.index(item)
+            decision = _validate_decision(
+                decision,
+                item["text"],
+                valid_metrics,
+                expected_scope,
+                item["reporting_scope"],
             )
+
+            decision_data = decision.model_dump()
+            decision_data.update({
+                "reporting_scope": item["reporting_scope"],
+                "page_type": item["page_type"],
+                "section_label": item["section_label"],
+            })
             page_decisions.append(decision_data)
 
-            page_record = item["page_record"]
-            page_record.update({
+            item["page_record"].update({
                 "llm_status": decision.status,
-                "llm_reporting_scope": decision.reporting_scope,
-                "llm_page_type": decision.page_type,
+                "llm_confidence": decision.confidence,
+                "llm_reporting_scope": item["reporting_scope"],
+                "llm_page_type": item["page_type"],
+                "llm_section_label": item["section_label"],
                 "llm_matched_metrics": [
                     mapping.model_dump()
                     for mapping in decision.matched_metrics
@@ -630,23 +806,26 @@ def select_pages_llm(state: FinancialGraphState) -> dict:
                 "llm_selection_reason": decision.reason,
             })
 
-    selected_pages = []
-    review_pages = []
-    excluded_pages = []
-
     decisions_by_page = {
         decision["page_number"]: decision
         for decision in page_decisions
     }
 
-    for item in prepared_pages:
-        page_number = item["page_number"]
-        decision = decisions_by_page.get(page_number)
+    page_records = {
+        item["page_number"]: item["page_record"]
+        for item in pages
+    }
 
-        if decision is None:
-            continue
+    selected_pages = []
+    review_pages = []
+    excluded_pages = []
 
-        page_record = item["page_record"]
+    for decision in page_decisions:
+        page_number = decision["page_number"]
+        page_record = page_records.get(
+            page_number,
+            {"page_number": page_number},
+        )
 
         if decision["status"] == "RELEVANT":
             selected_pages.append(page_record)
@@ -655,29 +834,14 @@ def select_pages_llm(state: FinancialGraphState) -> dict:
         else:
             excluded_pages.append(page_record)
 
-    for decision in page_decisions:
-        if decision["status"] != "REVIEW_REQUIRED":
-            continue
-
-        page_number = decision["page_number"]
-
-        if not any(
-            page["page_number"] == page_number
-            for page in review_pages
-        ):
-            review_pages.append({
-                "page_number": page_number,
-                "llm_status": "REVIEW_REQUIRED",
-                "llm_selection_reason": decision["reason"],
-            })
-
     page_decisions.sort(key=lambda item: item["page_number"])
     selected_pages.sort(key=lambda item: item["page_number"])
     review_pages.sort(key=lambda item: item["page_number"])
     excluded_pages.sort(key=lambda item: item["page_number"])
 
+    print("Batch size:", BATCH_SIZE)
     print("Total PDF pages:", len(pdf_pages))
-    print("Pages evaluated by LLM:", len(prepared_pages))
+    print("Pages with text:", len(pages))
     print("Total page decisions:", len(page_decisions))
     print("Selected pages:", len(selected_pages))
     print("Pages requiring review:", len(review_pages))
