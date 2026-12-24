@@ -1350,4 +1350,10 @@ def select_pages(state: FinancialGraphState) -> dict:
     }
 
 
+
+def select_pages_llm(state: FinancialGraphState) -> dict:
+    """Compatibility entry point for the rule-based plus LLM selector."""
+
+    return select_pages(state)
+
 ```
