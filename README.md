@@ -1,4 +1,4 @@
-### RAG_RECOVERY_INTERACTIVE
+### rag_recovery_interactive.py
 ```python
 """RAG recovery for financial spreading extraction."""
 
@@ -565,8 +565,15 @@ def _label_terms(
     description: str = "",
     formula: str = "",
     remarks: str = "",
+    additional_rules: str = "",
 ) -> List[str]:
-    source = " ".join((variable, description, formula, remarks))
+    source = " ".join((
+        variable,
+        description,
+        formula,
+        remarks,
+        additional_rules,
+    ))
     terms = re.findall(
         r"[a-z][a-z0-9&'/-]{2,}",
         _normalize_text(source),
@@ -595,6 +602,7 @@ def _build_retrieval_query(metric: Dict[str, Any]) -> str:
         str(metric.get("description") or "")[:1800],
         f"Formula: {metric.get('formula') or ''}",
         f"Remarks: {metric.get('remarks') or ''}",
+        f"Additional Rules: {metric.get('additional_rules') or ''}",
     ]
     return " ".join(part for part in parts if part.strip())
 
@@ -674,6 +682,7 @@ def rerank_financial_chunks(
     description: str,
     formula: str,
     remarks: str,
+    additional_rules: str,
     model_name: str,
     top_n: int,
     w_semantic: float = 0.65,
@@ -688,7 +697,13 @@ def rerank_financial_chunks(
     if not docs:
         return []
 
-    labels = _label_terms(variable, description, formula, remarks)
+    labels = _label_terms(
+        variable,
+        description,
+        formula,
+        remarks,
+        additional_rules,
+    )
     semantic = _minmax(_cross_encoder_scores(docs, query, model_name))
     scored = []
 
@@ -830,6 +845,7 @@ def _retrieve_financial_documents(
             description=str(metric.get("description") or ""),
             formula=str(metric.get("formula") or ""),
             remarks=str(metric.get("remarks") or ""),
+            additional_rules=str(metric.get("additional_rules") or ""),
             model_name=settings.rag_rerank_model,
             top_n=top_n,
             w_semantic=float(
@@ -1402,65 +1418,89 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         "rag_collection_name": collection_name,
     }
 
+def _resolve_interactive_metric(
+    metric: Dict[str, Any],
+    excel_data: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Merge the manually selected metric with its parsed template row."""
+    worksheet = str(metric.get("worksheet") or "").strip()
+    variable = str(metric.get("variable") or "").strip()
+
+    if not worksheet or not variable:
+        raise ValueError("Metric must include worksheet and variable.")
+
+    template_metric = next(
+        (
+            item for item in excel_data
+            if _normalize_name(item.get("worksheet")) == _normalize_name(worksheet)
+            and _normalize_name(item.get("variable")) == _normalize_name(variable)
+        ),
+        {},
+    )
+
+    resolved = dict(template_metric)
+    resolved.update(metric)
+    resolved["worksheet"] = worksheet
+    resolved["variable"] = variable
+
+    rules = resolved.get("additional_rules")
+    if rules is None:
+        resolved["additional_rules"] = ""
+    elif isinstance(rules, list):
+        resolved["additional_rules"] = "\n".join(
+            str(rule).strip() for rule in rules if str(rule).strip()
+        )
+    else:
+        resolved["additional_rules"] = str(rules).strip()
+
+    return resolved
+
+
 def rag_recovery_interactive(
     selected_pages: List[Dict[str, Any]],
     metric: Dict[str, Any],
+    excel_data: Optional[List[Dict[str, Any]]] = None,
     pdf_file_name: str = "",
 ) -> Dict[str, Any]:
-    """Extract one user-provided financial metric from selected report pages."""
-
-    errors: List[str] = []
-
-    if not selected_pages:
-        return {
-            "status": "error",
-            "message": "No selected PDF pages were provided.",
-            "errors": errors,
-        }
-
-    required_fields = ("worksheet", "variable", "description")
-    missing_fields = [
-        field for field in required_fields
-        if not str(metric.get(field) or "").strip()
-    ]
-    if missing_fields:
-        return {
-            "status": "error",
-            "message": f"Missing metric fields: {missing_fields}",
-            "errors": errors,
-        }
-
-    selected_pages = sorted(selected_pages, key=_page_number)
+    """Run RAG recovery for one manually selected template metric."""
+    template_data = [dict(item) for item in (excel_data or [])]
+    resolved_metric = _resolve_interactive_metric(metric, template_data)
+    selected_pages = sorted(
+        selected_pages or [],
+        key=_page_number,
+    )
     selected_pages = _filter_consolidated_pages(selected_pages)
+    errors = []
+
     if not selected_pages:
         return {
-            "status": "error",
-            "message": "No usable consolidated pages remain.",
-            "errors": errors,
+            "status": "skipped",
+            "metric": resolved_metric,
+            "years": [],
+            "answers": [],
+            "answers_by_year": {},
+            "errors": ["rag_recovery_interactive skipped: no selected_pages"],
+            "use_rag": False,
         }
 
     years = detect_years(selected_pages) or [None]
     answers_by_year = {
-        year: [_empty_answer(metric)]
+        year: [_empty_answer(resolved_metric)]
         for year in years
     }
 
     settings = get_settings()
     source_link = (
-        str(getattr(settings, "sharepoint_link", "") or "")
-        + str(pdf_file_name or "").replace(" ", "%20")
+        settings.sharepoint_link
+        + (pdf_file_name or "").replace(" ", "%20")
     )
-
     chunk_size = _safe_int(settings.rag_chunk_size, 2000)
     chunk_overlap = _safe_int(settings.rag_chunk_overlap, 200)
     top_k = _safe_int(settings.rag_similarity_top_k, 10)
+    rerank_top_n = max(_safe_int(settings.rag_rerank_top_n, 8), 8)
     retrieve_multiplier = max(
         _safe_int(getattr(settings, "rag_retrieve_multiplier", 1), 1),
         1,
-    )
-    retrieve_top_n = max(
-        _safe_int(settings.rag_rerank_top_n, 8),
-        8,
     )
     retrieve_k = max(top_k * retrieve_multiplier, 20)
     layout_batch_size = _safe_int(
@@ -1471,7 +1511,6 @@ def rag_recovery_interactive(
         getattr(settings, "rag_layout_max_input_chars", 12000),
         12000,
     )
-
     collection_name = _build_collection_name()
 
     try:
@@ -1485,8 +1524,19 @@ def rag_recovery_interactive(
             max_input_chars=layout_max_input_chars,
             errors=errors,
         )
+
         if not prepared_docs:
-            raise ValueError("No structural or fallback chunks were prepared.")
+            return {
+                "status": "error",
+                "metric": resolved_metric,
+                "years": years,
+                "answers": answers_by_year.get(years[0], []),
+                "answers_by_year": answers_by_year,
+                "errors": errors + [
+                    "rag_recovery_interactive: no chunks were prepared"
+                ],
+                "use_rag": False,
+            }
 
         collection_name = _build_index(
             prepared_docs,
@@ -1509,16 +1559,22 @@ def rag_recovery_interactive(
             )
         )
     except Exception as exc:
-        logger.exception("Interactive RAG preparation or indexing failed")
+        logger.exception("Failed to prepare or index report pages")
         return {
             "status": "error",
-            "message": str(exc),
-            "errors": errors,
+            "metric": resolved_metric,
+            "years": years,
+            "answers": answers_by_year.get(years[0], []),
+            "answers_by_year": answers_by_year,
+            "errors": errors + [
+                f"Failed to prepare/index report pages: {exc}"
+            ],
+            "use_rag": False,
         }
 
     _extract_metric_pass(
-        metrics=[metric],
-        excel_data=[metric],
+        metrics=[resolved_metric],
+        excel_data=template_data or [resolved_metric],
         years=years,
         answers_by_year=answers_by_year,
         retrieval_chain=retrieval_chain,
@@ -1527,24 +1583,329 @@ def rag_recovery_interactive(
         structured_llm=structured_llm,
         settings=settings,
         source_link=source_link,
-        retrieve_top_n=retrieve_top_n,
+        retrieve_top_n=rerank_top_n,
         errors=errors,
     )
 
-    results = []
-    for year in years:
-        for answer in answers_by_year.get(year, []):
-            result = dict(answer)
-            result["year"] = year
-            results.append(result)
+    missing_years = _metric_missing_years(
+        resolved_metric,
+        answers_by_year,
+    )
+    if missing_years:
+        _extract_metric_pass(
+            metrics=[resolved_metric],
+            excel_data=template_data or [resolved_metric],
+            years=years,
+            answers_by_year=answers_by_year,
+            retrieval_chain=_build_retrieval_chain(
+                embedding_model_name=settings.rag_embedding_model,
+                similarity_top_k=retrieve_k * 2,
+            ),
+            collection_name=collection_name,
+            primary_docs=primary_docs,
+            structured_llm=structured_llm,
+            settings=settings,
+            source_link=source_link,
+            retrieve_top_n=rerank_top_n + 4,
+            errors=errors,
+            retry_years_by_metric={
+                (
+                    str(resolved_metric.get("worksheet") or ""),
+                    str(resolved_metric.get("variable") or ""),
+                ): missing_years
+            },
+        )
+
+    latest = years[0] if years else None
+    answers = answers_by_year.get(latest, [])
 
     return {
-        "status": "success",
-        "metric": metric,
-        "years_detected": years,
-        "results": results,
+        "status": "completed",
+        "metric": resolved_metric,
+        "years": [year for year in years if year is not None],
+        "answers": answers,
+        "answers_by_year": answers_by_year,
         "errors": errors,
+        "use_rag": True,
         "rag_collection_name": collection_name,
     }
+
+
+```
+
+### financial_spreading_interactive_rag_test.ipynb.py
+```python
+# Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# base_environment = "databricks_ai_v6"
+# environment_version = "6"
+# dependencies = [
+#   "-r ../utils/requirements.txt",
+#   "openpyxl",
+# ]
+# ///
+
+# MAGIC %pip install -r ../utils/requirements.txt
+
+# COMMAND ----------
+
+# MAGIC %run ../utils/databricks_scripts/storage_operations
+
+# COMMAND ----------
+
+# MAGIC %pip install --upgrade "openpyxl>=3.1.5"
+
+# COMMAND ----------
+
+# MAGIC %pip install faiss-cpu
+# MAGIC dbutils.library.restartPython()
+
+# COMMAND ----------
+
+# MAGIC %load_ext autoreload
+# MAGIC %autoreload 2
+
+# COMMAND ----------
+
+STORAGE_ACCOUNT_NAME = "mscstagailtuprd03"
+FOLDER_NAME = "projects"
+TENANT_ID = "07751f8b-9617-49d5-9024-85f034f400ec"
+DBR_MI = "fa515616-7575-408d-8196-320484b017c7"
+
+storage_host = f"{STORAGE_ACCOUNT_NAME}.dfs.core.windows.net"
+folder = "FinancialSpreading"
+path = f"abfss://{FOLDER_NAME}@{storage_host}/{folder}"
+dbutils.fs.ls(path)
+
+# COMMAND ----------
+
+import json
+import logging
+import os
+import sys
+
+import pandas as pd
+
+sys.path.insert(0, "../utils")
+sys.path.insert(0, "../chain_GAILTU-FinancialSpreading/src/core")
+
+logger = logging.getLogger(__name__)
+logging.basicConfig(level=logging.WARNING)
+
+# COMMAND ----------
+
+from config import get_settings
+
+for item in get_settings().paths:
+    globals()[item["name"]] = item["reference"]
+    print(item["name"], "=", item["reference"])
+
+# COMMAND ----------
+
+dbutils.widgets.text(
+    "mnt",
+    "/mnt/projects/FinancialSpreading/",
+    "Mount path",
+)
+dbutils.widgets.text(
+    "template_path",
+    "Test/creditlens_template_with_additional_rules.xlsx",
+    "Excel template file path",
+)
+dbutils.widgets.text(
+    "pdf_file_name",
+    "/NL/Adyen/Adyenreport.pdf",
+    "PDF file name",
+)
+
+# COMMAND ----------
+
+mnt = dbutils.widgets.get("mnt")
+template_path = dbutils.widgets.get("template_path")
+pdf_file_name = dbutils.widgets.get("pdf_file_name")
+
+file_path = (
+    f"abfss://{FOLDER_NAME}@{storage_host}/{folder}/{template_path}"
+)
+pdf_source = input_path.removeprefix("/mnt/") + pdf_file_name
+
+# COMMAND ----------
+
+print("Excel template:", file_path)
+print("PDF source:", pdf_source)
+
+# COMMAND ----------
+
+os.environ["AZURE_OPENAI_API_KEY"] = dbutils.secrets.get(
+    scope="azure-key-vault-scope",
+    key="openai-apim-api-key",
+)
+
+# COMMAND ----------
+
+from langgraph.graph import END, START, StateGraph
+
+from graph.graph_state import FinancialGraphState
+from nodes.annual_report_parser import annual_report_parser
+from nodes.connect_llm import connect_llm
+from nodes.read_creditlens_template import read_creditlens_template
+from nodes.select_pages_llm import select_pages_llm
+from nodes.source_language import source_language
+
+
+def build_pre_rag_test_graph():
+    workflow = StateGraph(FinancialGraphState)
+
+    workflow.add_node(
+        "read_creditlens_template",
+        read_creditlens_template,
+    )
+    workflow.add_node("annual_report_parser", annual_report_parser)
+    workflow.add_node("source_language", source_language)
+    workflow.add_node("connect_llm", connect_llm)
+    workflow.add_node("select_pages_llm", select_pages_llm)
+
+    workflow.add_edge(START, "read_creditlens_template")
+    workflow.add_edge(
+        "read_creditlens_template",
+        "annual_report_parser",
+    )
+    workflow.add_edge("annual_report_parser", "source_language")
+    workflow.add_edge("source_language", "connect_llm")
+    workflow.add_edge("connect_llm", "select_pages_llm")
+    workflow.add_edge("select_pages_llm", END)
+
+    return workflow.compile()
+
+
+graph = build_pre_rag_test_graph()
+print("Pre-RAG test graph compiled successfully.")
+
+# COMMAND ----------
+
+pre_rag_result = graph.invoke({
+    "excel_path": file_path,
+    "pdf_source": pdf_source,
+    "output_path": output_path,
+    "pdf_file_name": pdf_file_name,
+    "errors": [],
+})
+
+selected_pages = pre_rag_result.get("selected_pages", [])
+excel_data = pre_rag_result.get("excel_data", [])
+
+print("PDF pages parsed:", len(pre_rag_result.get("pdf_pages", [])))
+print("Pages selected for RAG:", len(selected_pages))
+print(
+    "Selected PDF page numbers:",
+    [page.get("page_number") for page in selected_pages],
+)
+print("Template metrics loaded:", len(excel_data))
+print("Workflow errors:", pre_rag_result.get("errors", []))
+
+if not selected_pages:
+    raise ValueError(
+        "No PDF pages were selected. Check the page-selection results."
+    )
+
+if not excel_data:
+    raise ValueError(
+        "No metrics were loaded. Check the CreditLens Excel template."
+    )
+
+# COMMAND ----------
+
+metrics_df = pd.DataFrame([
+    {
+        "Worksheet": item.get("worksheet"),
+        "Row ID": item.get("row_id"),
+        "Variable": item.get("variable"),
+        "Description": item.get("description"),
+        "Formula": item.get("formula"),
+        "Remarks": item.get("remarks"),
+        "Additional Rules": item.get("additional_rules"),
+    }
+    for item in excel_data
+])
+
+display(metrics_df)
+
+# COMMAND ----------
+
+# Enter the worksheet and variable to test.
+worksheet = "Income_Statement"
+variable = "Revenue"
+row_id = None
+
+matching_metrics = [
+    item for item in excel_data
+    if str(item.get("worksheet") or "").strip().casefold()
+    == worksheet.strip().casefold()
+    and str(item.get("variable") or "").strip().casefold()
+    == variable.strip().casefold()
+]
+
+if row_id is not None:
+    matching_metrics = [
+        item for item in matching_metrics
+        if str(item.get("row_id")) == str(row_id)
+    ]
+
+if not matching_metrics:
+    raise ValueError(
+        f"Metric not found in template: {worksheet} / {variable}"
+    )
+
+if len(matching_metrics) > 1:
+    raise ValueError(
+        "More than one matching metric was found. Set row_id to identify it."
+    )
+
+metric = dict(matching_metrics[0])
+
+# Optional test-specific overrides. Leave values as None to use Excel values.
+metric_overrides = {
+    "description": None,
+    "formula": None,
+    "remarks": None,
+    "priority": None,
+    "additional_rules": None,
+}
+metric.update({
+    key: value
+    for key, value in metric_overrides.items()
+    if value is not None
+})
+
+print("Metric prompt passed to RAG:")
+print(json.dumps(metric, indent=2, ensure_ascii=False, default=str))
+print("\nAdditional Rules:")
+print(metric.get("additional_rules") or "No Additional Rules in this template row.")
+
+# COMMAND ----------
+
+from nodes.rag_recovery_interactive import rag_recovery_interactive
+
+rag_result = rag_recovery_interactive(
+    selected_pages=selected_pages,
+    metric=metric,
+    excel_data=excel_data,
+    pdf_file_name=pdf_file_name,
+)
+
+print(json.dumps(
+    rag_result,
+    indent=2,
+    ensure_ascii=False,
+    default=str,
+))
+
+# COMMAND ----------
+
+print("RAG status:", rag_result.get("status"))
+print("Metric:", rag_result.get("metric", {}).get("variable"))
+print("Years detected:", rag_result.get("years"))
+print("Errors:", rag_result.get("errors", []))
 
 ```
