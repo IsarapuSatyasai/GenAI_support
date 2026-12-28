@@ -1,3 +1,104 @@
+### READ_CREDITLENS_TEMPLATE
+```python
+
+"""Read CreditLens template metrics and extraction instructions."""
+
+import re
+from typing import Any
+
+import pandas as pd
+
+from graph.graph_state import FinancialGraphState
+from template.excel_reader import read_xlsx
+
+
+def _normalize_column_name(column: Any) -> str:
+    """Normalize a column name for consistent lookup."""
+    return re.sub(r"[^a-z0-9]", "", str(column).casefold())
+
+
+def _get_cell_value(row: pd.Series, column: str):
+    """Return a normalized cell value using flexible column matching."""
+    target = _normalize_column_name(column)
+
+    actual_column = next(
+        (
+            name for name in row.index
+            if _normalize_column_name(name) == target
+        ),
+        None,
+    )
+
+    if actual_column is None:
+        return None
+
+    value = row.get(actual_column)
+
+    if value is None or pd.isna(value):
+        return None
+
+    if isinstance(value, str):
+        value = value.strip()
+        return value or None
+
+    return value
+
+
+def read_creditlens_template(state: FinancialGraphState) -> dict:
+    """Read metric definitions and Additional Rules from Excel."""
+    excel_path = state["excel_path"]
+    creditlens_metrics = []
+
+    try:
+        creditlens_dfs = read_xlsx(excel_path)
+
+        for worksheet_name, dataframe in creditlens_dfs.items():
+            dataframe.columns = [
+                str(column).strip()
+                for column in dataframe.columns
+            ]
+
+            for _, row in dataframe.iterrows():
+                variable = _get_cell_value(row, "Variable")
+
+                if not variable or variable in {
+                    "table_name",
+                    "table_description",
+                }:
+                    continue
+
+                metric = {
+                    "worksheet": worksheet_name,
+                    "row_id": _get_cell_value(row, "No"),
+                    "variable": variable,
+                    "description": _get_cell_value(
+                        row, "Description"
+                    ),
+                    "formula": _get_cell_value(row, "Formula"),
+                    "remarks": _get_cell_value(row, "Remarks"),
+                    "additional_rules": _get_cell_value(
+                        row, "Additional Rules"
+                    ),
+                }
+
+                creditlens_metrics.append(metric)
+
+        return {
+            "excel_data": creditlens_metrics,
+            "errors": [],
+        }
+
+    except Exception as exc:
+        return {
+            "excel_data": [],
+            "errors": [
+                f"Excel read error: {str(exc)}"
+            ],
+        }
+
+```
+
+
 ### RAG_RECOVERY_NODE
 ```python
 """Graph-integrated RAG recovery for financial spreading extraction."""
