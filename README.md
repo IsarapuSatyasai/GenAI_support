@@ -18,7 +18,6 @@ from langchain_core.runnables import RunnableLambda, RunnablePassthrough
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from config import get_settings
-from custom_lcel_components.chunk import base_chunker
 from custom_lcel_components.indexing import index_chunks_llama
 from custom_lcel_components.llm import create_llm
 from custom_lcel_components.postretrieval import create_context_from_chunks
@@ -38,7 +37,7 @@ from prompts.user_prompt import get_user_prompt
 
 logger = logging.getLogger(__name__)
 
-TEST_WORKSHEET = "Income Statement"
+TEST_WORKSHEET = "Income_Statement"
 YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 NUMBER_RE = re.compile(
     r"(?<![\w])(?:\()?-?\d{1,3}(?:[.,\s]\d{3})*(?:[.,]\d+)?(?:\))?"
@@ -89,7 +88,7 @@ DEFAULT_CHUNK_SIZE = 2000
 DEFAULT_CHUNK_OVERLAP = 200
 DEFAULT_SIMILARITY_TOP_K = 10
 DEFAULT_RERANK_TOP_N = 8
-DEFAULT_RETRIEVE_MULTIPLIER = 2
+DEFAULT_RETRIEVE_MULTIPLIER = 1
 DEFAULT_LAYOUT_BATCH_SIZE = 2
 DEFAULT_LAYOUT_MAX_INPUT_CHARS = 12000
 DEFAULT_NUMERIC_COVERAGE_THRESHOLD = 0.98
@@ -239,6 +238,16 @@ def _primary_statement_page_numbers(
         "cash_flow",
         "changes_in_equity",
     }
+    category_aliases = {
+        "profit_and_loss_statement": "income_statement",
+        "statement_of_profit_or_loss": "income_statement",
+        "statement_of_comprehensive_income": "income_statement",
+        "statement_of_financial_position": "balance_sheet",
+        "cash_flow_statement": "cash_flow",
+        "cash_flows": "cash_flow",
+        "statement_of_cash_flows": "cash_flow",
+        "statement_of_changes_in_equity": "changes_in_equity",
+    }
     page_numbers = set()
 
     for page in pages:
@@ -246,9 +255,16 @@ def _primary_statement_page_numbers(
         categories = page.get("categories") or []
         if isinstance(categories, str):
             categories = [item.strip() for item in categories.split(",")]
-        category_match = bool(primary_categories.intersection(
-            str(item).casefold() for item in categories
-        ))
+        normalized_categories = {
+            category_aliases.get(
+                re.sub(r"[\s-]+", "_", str(item).strip().casefold()),
+                re.sub(r"[\s-]+", "_", str(item).strip().casefold()),
+            )
+            for item in categories
+        }
+        category_match = bool(
+            primary_categories.intersection(normalized_categories)
+        )
         heading_match = bool(
             PRIMARY_STATEMENT_RE.search(_page_text(page)[:2500])
         )
@@ -831,31 +847,19 @@ def _build_collection_name() -> str:
     return f"rag_recovery_{uuid4().hex[:20]}"
 
 
-def _build_index_chain(
+def _build_index(
+    prepared_docs: List[Document],
     collection_name: str,
     embedding_model: str,
-    chunk_size: int,
-    chunk_overlap: int,
-):
-    chunk_step = RunnableLambda(base_chunker).bind(
-        chunk_size=chunk_size,
-        chunk_overlap=chunk_overlap,
-        remove_duplicates=True,
-    )
-    index_step = RunnableLambda(index_chunks_llama).bind(
+) -> str:
+    """Index prepared structural chunks without splitting tables again."""
+    return index_chunks_llama(
+        {
+            "collection_name": collection_name,
+            "chunks": _documents_to_lcel_chunks(prepared_docs),
+        },
         embedding_model_name=embedding_model,
         sentence_window_retrieval=False,
-    )
-    return (
-        RunnablePassthrough.assign(
-            chunks=RunnableLambda(lambda value: value["documents"])
-            | chunk_step
-        )
-        | RunnableLambda(lambda value: {
-            "collection_name": collection_name,
-            "chunks": value["chunks"],
-        })
-        | index_step
     )
 
 
@@ -1244,7 +1248,8 @@ def _run_metric_pass(
                     top_n=support_page_top_n,
                 )
             )
-            support_pages_by_metric[variable] = supporting_page_numbers
+            support_key = f"{worksheet}::{variable}"
+            support_pages_by_metric[support_key] = supporting_page_numbers
 
             retrieval_chain = _build_retrieval_chain(
                 embedding_model=str(settings.rag_embedding_model),
@@ -1340,7 +1345,9 @@ def _run_metric_pass(
                 )
         except Exception as exc:
             logger.exception("RAG extraction failed for metric %s", variable)
-            errors.append(f"rag_recovery metric '{variable}' error: {exc}")
+            errors.append(
+                f"rag_recovery metric '{worksheet}::{variable}' error: {exc}"
+            )
 
 
 def rag_recovery(state: FinancialGraphState) -> dict:
@@ -1393,8 +1400,9 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         ),
     )
 
-    if TEST_WORKSHEET:
-        target_worksheet = _normalize_worksheet(TEST_WORKSHEET)
+    test_worksheet = os.getenv("TEST_WORKSHEET", TEST_WORKSHEET).strip()
+    if test_worksheet:
+        target_worksheet = _normalize_worksheet(test_worksheet)
         metrics = [
             metric for metric in metrics
             if _normalize_worksheet(metric.get("worksheet"))
@@ -1403,7 +1411,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         logger.info(
             "TEST_WORKSHEET enabled: processing %d metrics for '%s'",
             len(metrics),
-            TEST_WORKSHEET,
+            test_worksheet,
         )
 
         if not metrics:
@@ -1413,7 +1421,7 @@ def rag_recovery(state: FinancialGraphState) -> dict:
                 if item.get("worksheet")
             })
             error = (
-                f"TEST_WORKSHEET '{TEST_WORKSHEET}' not found. "
+                f"TEST_WORKSHEET '{test_worksheet}' not found. "
                 f"Available worksheets: {available_worksheets}"
             )
             logger.warning(error)
@@ -1541,14 +1549,11 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         if not prepared_docs:
             raise ValueError("No usable report chunks were prepared.")
 
-        index_documents = _documents_to_lcel_chunks(prepared_docs)
-        index_chain = _build_index_chain(
+        _build_index(
+            prepared_docs=prepared_docs,
             collection_name=collection_name,
             embedding_model=str(settings.rag_embedding_model),
-            chunk_size=chunk_size,
-            chunk_overlap=chunk_overlap,
         )
-        index_chain.invoke({"documents": index_documents})
 
         primary_docs = _prepare_primary_documents(
             selected_pages,
@@ -1563,13 +1568,14 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         )
     except Exception as exc:
         logger.exception("RAG indexing or chain initialization failed")
+        latest_year = years[0] if years else None
+        empty_answers = answers_by_year.get(
+            latest_year,
+            [_empty_answer(metric) for metric in excel_data],
+        )
         return {
-            "original_answers": [
-                _empty_answer(metric) for metric in excel_data
-            ],
-            "answers": [
-                _empty_answer(metric) for metric in excel_data
-            ],
+            "original_answers": empty_answers,
+            "answers": empty_answers,
             "answers_by_year": answers_by_year,
             "years": [year for year in years if year is not None],
             "errors": errors + [
@@ -1640,6 +1646,15 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         if _safe_int((document.metadata or {}).get("page_number"), -1) >= 0
     })
 
+    logger.info(
+        "RAG recovery completed: input_pages=%d, filtered_pages=%d, "
+        "prepared_pages=%d, primary_pages=%d, metrics=%d",
+        len(raw_selected_pages),
+        len(selected_pages),
+        len(prepared_page_numbers),
+        len(primary_page_numbers),
+        len(metrics),
+    )
     return {
         "original_answers": answers,
         "answers": answers,
@@ -1648,12 +1663,6 @@ def rag_recovery(state: FinancialGraphState) -> dict:
         "errors": errors,
         "use_rag": True,
         "rag_collection_name": collection_name,
-        "input_page_count": len(raw_selected_pages),
-        "pages_after_consolidated_filter": len(selected_pages),
-        "prepared_page_count": len(prepared_page_numbers),
-        "prepared_page_numbers": prepared_page_numbers,
-        "primary_pages_included": sorted(primary_page_numbers),
-        "supporting_pages_by_metric": support_pages_by_metric,
     }
 
 ```
